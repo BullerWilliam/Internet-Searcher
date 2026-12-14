@@ -15,6 +15,9 @@ $nativeOut = Join-Path $repo 'dist\extension'
 $launcher = Join-Path $repo 'extension\launcher\AIPSLauncher.csproj'
 $mcpServer = Join-Path $repo 'extension\mcp\AdvancedIPScannerMcp.csproj'
 $qtDevKit = Join-Path $env:LOCALAPPDATA 'Temp\AIPSQtSource\qtbase'
+$osIconSource = Join-Path $repo 'extension\native\os_icons'
+$osIconOutput = Join-Path $nativeOut 'os_icons'
+$osIconFiles = @('linux.png', 'apple.png', 'windows.png', 'android.png', 'chromeos.png', 'harmonyos.png', 'wearos.png', 'tizen.png', 'fireos.png', 'webos.png', 'freertos.png', 'freebsd.png')
 
 if (-not $vsInstall -or -not (Test-Path -LiteralPath $vsDevCmd) -or -not (Test-Path -LiteralPath $compiler)) {
     throw 'Visual Studio 2022 C++ Build Tools are required. Install the Native Desktop C++ workload and rerun build.ps1.'
@@ -38,7 +41,7 @@ try {
         '/link', '/nologo', '/MACHINE:X86', '/SUBSYSTEM:WINDOWS',
         "/OUT:$nativeOut\AIPSInsightsQt.dll", "/IMPLIB:$nativeOut\AIPSInsightsQt.lib", "/DEF:$moduleDef",
         (Join-Path $qtDevKit 'exports\Qt5Core.lib'), (Join-Path $qtDevKit 'exports\Qt5Gui.lib'), (Join-Path $qtDevKit 'exports\Qt5Widgets.lib'),
-        'Comctl32.lib', 'Iphlpapi.lib', 'Ws2_32.lib', 'Winhttp.lib', 'User32.lib', 'Gdi32.lib'
+        'Comctl32.lib', 'Iphlpapi.lib', 'Ws2_32.lib', 'Winhttp.lib', 'Dnsapi.lib', 'User32.lib', 'Gdi32.lib'
     )
     $clLine = ($compilerArgs | ForEach-Object { '"' + $_.Replace('"', '\"') + '"' }) -join ' '
     $line = '"' + $vsDevCmd + '" -arch=x86 -host_arch=x64 >nul && cl ' + $clLine
@@ -52,6 +55,13 @@ if ($LASTEXITCODE -ne 0) { throw "Launcher publish failed with exit code $LASTEX
 
 dotnet publish $mcpServer -c Release -r win-x86 --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -o (Join-Path $repo 'dist')
 if ($LASTEXITCODE -ne 0) { throw "MCP server publish failed with exit code $LASTEXITCODE." }
+
+New-Item -ItemType Directory -Force -Path $osIconOutput | Out-Null
+foreach ($iconFile in $osIconFiles) {
+    $iconPath = Join-Path $osIconSource $iconFile
+    if (-not (Test-Path -LiteralPath $iconPath)) { throw "Operating-system icon is missing: $iconPath" }
+    Copy-Item -LiteralPath $iconPath -Destination $osIconOutput -Force
+}
 
 Write-Host 'Build complete:'
 Write-Host (Join-Path $repo 'dist\AdvancedIPScannerExtended.exe')

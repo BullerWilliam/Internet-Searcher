@@ -12,9 +12,7 @@
                 "http://192.168.0.1/ (HTTP 200)"
             ],
             "ports": [
-                53,
-                80,
-                443
+                80
             ],
             "printerInfo": "",
             "sharedFiles": [
@@ -30,12 +28,12 @@
             "ip": "192.168.0.2",
             "mac": "00:06:78:CA:77:7B",
             "model": "",
-            "name": "192.168.0.2",
+            "name": "Marantz-CINEMA-70s",
             "observed": true,
             "online": true,
             "os": "",
             "pages": [
-                "http://192.168.0.2/ (HTTP 200) [redirected to http://192.168.0.2:11080/]"
+                "http://192.168.0.2:11080/ (HTTP 200)"
             ],
             "ports": [
                 23,
@@ -55,7 +53,7 @@
             "ip": "192.168.0.3",
             "mac": "A4:CF:99:D0:EE:B8",
             "model": "",
-            "name": "192.168.0.3",
+            "name": "Stue-Hjtaler",
             "observed": true,
             "online": true,
             "os": "",
@@ -76,11 +74,11 @@
         },
         {
             "ip": "192.168.0.4",
-            "mac": "4C:03:4F:68:13:20",
+            "mac": "",
             "model": "",
-            "name": "DESKTOP-2GFQQFM",
-            "observed": true,
-            "online": true,
+            "name": "192.168.0.4",
+            "observed": false,
+            "online": false,
             "os": "",
             "pages": [
             ],
@@ -94,7 +92,7 @@
             "ttl": 0,
             "type": "Network device",
             "user": "",
-            "vendor": "Intel Corporate"
+            "vendor": ""
         },
         {
             "ip": "192.168.0.5",
@@ -386,7 +384,7 @@
             "ip": "192.168.0.18",
             "mac": "06:D2:B4:A1:14:EB",
             "model": "",
-            "name": "MAC-9BF757",
+            "name": "MacBook-Air-tilhrende-Timmi",
             "observed": true,
             "online": true,
             "os": "",
@@ -399,7 +397,7 @@
             ],
             "shares": [
             ],
-            "ttl": 64,
+            "ttl": 0,
             "type": "Network device",
             "user": "",
             "vendor": ""
@@ -518,17 +516,15 @@
             "ip": "192.168.0.24",
             "mac": "C0:EA:C3:62:5F:4F",
             "model": "",
-            "name": "192.168.0.24",
+            "name": "homey-653e4ba19bf4416c2d58849c",
             "observed": true,
             "online": true,
             "os": "",
             "pages": [
-                "http://192.168.0.24/ (HTTP 200) [redirected to http://192.168.0.24/web/]"
+                "http://192.168.0.24/web/ (HTTP 200)"
             ],
             "ports": [
-                80,
-                81,
-                443
+                80
             ],
             "printerInfo": "",
             "sharedFiles": [
@@ -652,11 +648,11 @@
         },
         {
             "ip": "192.168.0.30",
-            "mac": "C6:A4:B3:3B:B1:5B",
+            "mac": "",
             "model": "",
             "name": "192.168.0.30",
-            "observed": true,
-            "online": true,
+            "observed": false,
+            "online": false,
             "os": "",
             "pages": [
             ],
@@ -1488,11 +1484,11 @@
         },
         {
             "ip": "192.168.0.68",
-            "mac": "",
+            "mac": "C8:A3:E8:B4:72:95",
             "model": "",
             "name": "192.168.0.68",
-            "observed": false,
-            "online": false,
+            "observed": true,
+            "online": true,
             "os": "",
             "pages": [
             ],
@@ -1532,11 +1528,11 @@
         },
         {
             "ip": "192.168.0.70",
-            "mac": "C8:A3:E8:B4:72:95",
+            "mac": "",
             "model": "",
             "name": "192.168.0.70",
-            "observed": true,
-            "online": true,
+            "observed": false,
+            "online": false,
             "os": "",
             "pages": [
             ],
@@ -2238,18 +2234,15 @@
             "ip": "192.168.0.102",
             "mac": "94:CC:04:60:13:CF",
             "model": "",
-            "name": "192.168.0.102",
+            "name": "osmc",
             "observed": true,
             "online": true,
             "os": "",
             "pages": [
-                "http://192.168.0.102/ (HTTP 401)"
             ],
             "ports": [
                 21,
-                22,
-                80,
-                139
+                22
             ],
             "printerInfo": "",
             "sharedFiles": [
@@ -2331,7 +2324,7 @@
             "ip": "192.168.0.106",
             "mac": "00:00:00:00:00:00",
             "model": "",
-            "name": "192.168.0.106",
+            "name": "Najaaas",
             "observed": true,
             "online": true,
             "os": "",
@@ -2559,13 +2552,14 @@
             "pages": [
             ],
             "ports": [
+                62078
             ],
             "printerInfo": "",
             "sharedFiles": [
             ],
             "shares": [
             ],
-            "ttl": 0,
+            "ttl": 64,
             "type": "Network device",
             "user": "",
             "vendor": ""
@@ -3244,7 +3238,6 @@
                 135,
                 139,
                 445,
-                2869,
                 5357
             ],
             "printerInfo": "",
@@ -3481,14 +3474,15 @@
             "ip": "192.168.0.158",
             "mac": "AC:BC:B5:E2:14:8F",
             "model": "",
-            "name": "192.168.0.158",
+            "name": "Kkken",
             "observed": true,
             "online": true,
             "os": "",
             "pages": [
+                "http://192.168.0.158:5000/ (HTTP 403)"
             ],
             "ports": [
-                53
+                5000
             ],
             "printerInfo": "",
             "sharedFiles": [
@@ -3533,6 +3527,7 @@
             "pages": [
             ],
             "ports": [
+                3000
             ],
             "printerInfo": "",
             "sharedFiles": [
@@ -3680,7 +3675,7 @@
             "ip": "192.168.0.167",
             "mac": "F8:3F:51:8A:F1:9E",
             "model": "",
-            "name": "192.168.0.167",
+            "name": "Samsung-3",
             "observed": true,
             "online": true,
             "os": "",
@@ -4858,14 +4853,13 @@
             "pages": [
             ],
             "ports": [
-                62078
             ],
             "printerInfo": "",
             "sharedFiles": [
             ],
             "shares": [
             ],
-            "ttl": 64,
+            "ttl": 0,
             "type": "Network device",
             "user": "",
             "vendor": ""
@@ -5028,7 +5022,7 @@
             "ip": "192.168.0.228",
             "mac": "A4:30:7A:72:61:B0",
             "model": "",
-            "name": "192.168.0.228",
+            "name": "TIZEN",
             "observed": true,
             "online": true,
             "os": "",
@@ -5093,11 +5087,11 @@
         },
         {
             "ip": "192.168.0.231",
-            "mac": "00:00:00:00:00:00",
+            "mac": "",
             "model": "",
             "name": "192.168.0.231",
-            "observed": true,
-            "online": true,
+            "observed": false,
+            "online": false,
             "os": "",
             "pages": [
             ],
@@ -5300,8 +5294,7 @@
             "pages": [
             ],
             "ports": [
-                135,
-                139
+                135
             ],
             "printerInfo": "",
             "sharedFiles": [
@@ -5470,7 +5463,7 @@
         },
         {
             "ip": "192.168.0.248",
-            "mac": "8E:E7:69:2D:3A:C3",
+            "mac": "00:00:00:00:00:00",
             "model": "",
             "name": "192.168.0.248",
             "observed": true,
@@ -5624,23 +5617,22 @@
         }
     ],
     "format": "AdvancedIPScannerExtended",
-    "range": "192.168.0.1-192.168.0.254",
+    "range": "192.168.0.0/24",
     "routerMac": "A8:42:A1:E9:72:88",
     "routerMetadata": [
         "Web content type: text/html",
-        "HTTP Date: Mon, 14 Dec 2026 16:35:54 GMT",
+        "HTTP Date: Mon, 14 Dec 2026 18:50:19 GMT",
         "HTTP Content-Length: 272",
-        "HTTP Last-Modified: Tue, 23 Jun 2026 13:43:29 GMT",
-        "Hosted page title: AXE5400 Tri-Band Wi-Fi 6E Router"
+        "HTTP Last-Modified: Tue, 23 Jun 2026 13:43:29 GMT"
     ],
-    "routerModel": "AXE5400 Tri-Band Wi-Fi 6E Router",
+    "routerModel": "",
     "routerPages": [
-        "http://192.168.0.1:80/ (HTTP 200)",
-        "http://192.168.0.1:80/webpages/index.html (HTTP 200)"
+        "http://192.168.0.1/ (HTTP 200)",
+        "http://192.168.0.1/webpages/index.html (HTTP 200)"
     ],
     "routerResponseTime": "<1 ms",
     "routerStatus": "Check complete. Response time: <1 ms; 2 router pages checked.",
     "routerVendor": "TP-Link Systems Inc",
-    "savedAt": "2026-12-14T16:37:46Z",
+    "savedAt": "2026-12-14T19:04:12Z",
     "version": 1
 }
