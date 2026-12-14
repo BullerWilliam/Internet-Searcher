@@ -1,3 +1,13 @@
 /build/
 __pycache__/
 *.py[cod]
+**/bin/
+**/obj/
+/dist/*.pdb
+/dist/extension/*.obj
+/dist/extension/*.pdb
+/dist/extension/*.lib
+/dist/extension/*.exp
+/dist/extension/AIPSInsights.dll
+/dist/extension/*.dll.log
+*.obj

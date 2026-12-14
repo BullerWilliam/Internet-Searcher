@@ -20,8 +20,32 @@ The scanner is a stripped 32-bit native Qt 5.6.3 application. These C files are 
 
 The existing application already implements ICMP and ARP discovery, DNS/NetBIOS lookups, Windows share enumeration, SNMP system-name queries, and service identification using its bundled `service_probes` database. The GUI's device detail template is also included in the extracted package.
 
-## Feature work status
+## Extension
 
-The official binaries and their UI have not been modified. Adding new views and network discovery behavior requires a supported extension interface or the vendor's source/build toolchain; neither is present here. Avoid treating the decompiler output as source or replacing the scanner with a newly written interface. The next safe step is to obtain source or a documented plug-in/SDK route from Famatech, then implement the requested enhancements against the original UI.
+`dist/AdvancedIPScannerExtended.exe` launches the signed, original scanner and injects `dist/extension/AIPSInsightsQt.dll` into its process. The extension adds **Network map** and **Router** tabs to the scanner's existing Qt tab control. It appends an **Open services** column to the original Results model. Favorites and the original scanner controls remain in place. Added controls use the scanner's Qt runtime and style.
 
-The installer was obtained from [Advanced IP Scanner's official download page](https://www.advanced-ip-scanner.com/download/). Keep the vendor binaries and their license notices intact when using or sharing this repository.
+The original Results **Scan** control starts the enhanced scan, changes to a scanning state, and shows progress in the bottom status bar. A parallel quick pass discovers live hosts while Advanced IP Scanner's bundled console engine runs in parallel batches. The extension scans 50 common TCP service ports and looks up names through the original scanner, NetBIOS, reverse DNS, mDNS service advertisements, SNMP system names, SMB server metadata, and SSDP/UPnP friendly names. An informative title from an HTTP 200 page can supplement the device label when the host does not publish a name. Hosts that do not publish or answer name queries remain labeled by IP. It keeps every address in the selected range in Results and marks nonresponsive addresses offline. Live devices appear as discovery progresses and are enriched concurrently. Clicking the **Open services** cell opens the available service and hosted-page actions for that device.
+
+The map uses the available window width and grows with the number of devices. Every device connects directly to the router; hosted-page cards sit under their host and move with it. Printer and file-service devices are highlighted without separate class boxes. Drag empty space with the left mouse button to pan, use the wheel to zoom, and drag router or device cards to arrange the diagram. The **Fit map** control restores a whole-diagram view. Page cards omit HTTP 404 responses, open their links when clicked, show the page title or host/path and a success icon for HTTP 200, and load a small Edge-rendered preview five seconds after navigation. Authorized pages remain visible. Supported service links can open web/FTP clients, remote desktop, printer pages, or shared folders in Explorer. Online and offline device dots are green and red.
+
+Each scan checks the gateway's MAC vendor, ping response time, UPnP identity fields, HTTP server/content type, and common hosted HTTP(S) paths. Router model reporting is best-effort: many routers do not publish their hardware model without authenticated access. Port detection is TCP-based; UDP-only services are not included. SMB inspection lists share names and a limited number of first-level file names accessible to the current Windows account; it does not read file contents.
+
+### Build and launch
+
+Run `build.ps1` from this repository on Windows with .NET 10 and Visual Studio 2022 C++ Build Tools. The native extension targets the original Qt 5.6.3 runtime. The build script currently expects its matching header/import-library build cache at `%LOCALAPPDATA%\Temp\AIPSQtSource\qtbase`.
+
+Launch `dist/AdvancedIPScannerExtended.exe`. It opens the original signed Advanced IP Scanner window with the extension attached. The built MCP server is `dist/AdvancedIPScannerMcp.exe`; start it from an MCP client configuration such as:
+
+```json
+{
+  "mcpServers": {
+    "advanced-ip-scanner": {
+      "command": "C:\\path\\to\\Internet Searcher\\dist\\AdvancedIPScannerMcp.exe"
+    }
+  }
+}
+```
+
+Keep the scanner running while using MCP. Tools are get_state, scan_range, press_scan_button, get_scan_results, move_map_node, fit_map, check_router, get_router_info, and select_tab. scan_range accepts IPv4 CIDR ranges from /20 through /32 or an inclusive address range up to 5,000 hosts. Scans should be limited to networks you are authorized to inspect. MCP controls the actual scanner tabs, exercises the original Scan button, moves router/device nodes for layout checks, fits the full diagram, and reports live scan results.
+
+The installer was obtained from [Advanced IP Scanner's official download page](https://www.advanced-ip-scanner.com/download/). Keep vendor binaries and their license notices intact when using or sharing this repository.

@@ -55,7 +55,7 @@ internal static class Program
         string repo = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, ".."));
         string appFolder = Path.Combine(repo, "vendor_reference", "extracted", "app", "Advanced IP Scanner v2");
         string scanner = Path.Combine(appFolder, "advanced_ip_scanner.exe");
-        string extension = Path.Combine(repo, "dist", "extension", "AIPSInsights.dll");
+        string extension = Path.Combine(repo, "dist", "extension", "AIPSInsightsQt.dll");
 
         if (!File.Exists(scanner) || !File.Exists(extension))
         {
@@ -122,18 +122,7 @@ internal static class Program
             CloseHandle(loadThread); loadThread = 0;
             VirtualFreeEx(process, remoteText, 0, MemRelease); remoteText = 0;
 
-            nint localModule = LoadLibraryW(dllPath);
-            if (localModule == 0) throw new InvalidOperationException($"The extension could not be loaded locally ({Marshal.GetLastWin32Error()}).");
-            nint localStart = GetProcAddress(localModule, "AIPSStartExtension");
-            if (localStart == 0) throw new InvalidOperationException("The extension start entry point is missing.");
-            uint offset = unchecked((uint)(localStart.ToInt64() - localModule.ToInt64()));
-            nint remoteStart = unchecked((nint)(moduleAddress + offset));
-            nint startThread = CreateRemoteThread(process, 0, 0, remoteStart, 0, 0, out _);
-            if (startThread == 0) throw new InvalidOperationException($"Extension start failed ({Marshal.GetLastWin32Error()}).");
-            uint startWait = WaitForSingleObject(startThread, 10000);
-            if (startWait == WaitTimeout) throw new TimeoutException("The extension did not finish initializing in time.");
-            CloseHandle(startThread);
-            return startWait == WaitObject0;
+            return true;
         }
         finally
         {
