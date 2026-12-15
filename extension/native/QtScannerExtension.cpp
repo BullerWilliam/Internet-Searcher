@@ -1215,6 +1215,7 @@ bool RunOriginalConsoleScan(const std::wstring& cidr,std::wstring& error) {
     for(auto& worker:detailThreads)worker.join();
     if(discovered.empty())PublishScanPhase(2,L"Device details complete (no online devices)",1,1,first,last);
 <<<<<<< HEAD
+<<<<<<< HEAD
     else {
         PublishScanPhase(2,L"Device details complete",detailTotal,detailTotal,first,last);
         if(g_hostnameDiscovery.load()){
@@ -1234,6 +1235,9 @@ bool RunOriginalConsoleScan(const std::wstring& cidr,std::wstring& error) {
         }
     }
     PublishScanPhase(3,L"Checking router response, metadata and hosted pages",0,1,first,last);while(g_routerChecking.load()){while(PauseGate()){}Sleep(25);}bool expectedRouter=false;if(g_routerChecking.compare_exchange_strong(expectedRouter,true)){CheckRouter();g_routerChecking=false;PostMessageW(g_main,kRouterFinishedMessage,0,0);}PublishScanPhase(3,L"Router check complete",1,1,first,last);
+=======
+    PublishScanPhase(3,L"Checking router response, metadata and hosted pages",0,1,first,last);g_routerChecking=true;CheckRouter();g_routerChecking=false;PublishScanPhase(3,L"Router check complete",1,1,first,last);PostMessageW(g_main,kRouterFinishedMessage,0,0);
+>>>>>>> parent of d2e12cf (f)
 =======
     PublishScanPhase(3,L"Checking router response, metadata and hosted pages",0,1,first,last);g_routerChecking=true;CheckRouter();g_routerChecking=false;PublishScanPhase(3,L"Router check complete",1,1,first,last);PostMessageW(g_main,kRouterFinishedMessage,0,0);
 >>>>>>> parent of d2e12cf (f)
@@ -1325,11 +1329,16 @@ void UpdateScanProgressUi(bool scanning) {
     if(g_originalScanButton){g_originalScanButton->setText(Q(buttonText));g_originalScanButton->setEnabled(!scanning);}
     if(g_clearScanButton)g_clearScanButton->setEnabled(!scanning);
     unsigned progress=g_scanProgress.load(),total=g_scanTotal.load();g_scanUiActive=scanning;g_bottomProgressVisible=(scanning&&g_scanProgressBar);g_bottomProgressValue=scanning?std::min(progress,total):0;g_bottomProgressMaximum=scanning?total:0;
+<<<<<<< HEAD
     std::wstring wideMessage;{std::lock_guard<std::mutex> lock(g_dataMutex);wideMessage=g_scanMessage;}QString message=Q(wideMessage);
     if(g_scanProgressWidget)g_scanProgressWidget->setVisible(scanning);
     if(g_scanProgressLabel&&scanning)g_scanProgressLabel->setText(message);
     if(g_scanProgressBar){g_scanProgressBar->setVisible(scanning);if(scanning){unsigned percent=total?(unsigned)(((uint64_t)std::min(progress,total)*100u)/total):0;g_scanProgressBar->setRange(0,100);g_scanProgressBar->setValue((int)percent);g_scanProgressBar->setFormat(QStringLiteral("%p%"));g_scanProgressBar->setToolTip(QString::number(percent)+QStringLiteral("%"));}else{g_scanProgressBar->setRange(0,100);g_scanProgressBar->setValue(0);g_scanProgressBar->setFormat(QStringLiteral("%p%"));}}
     if(g_statusBar){g_statusBar->setVisible(scanning||!g_createdStatusBar);if(scanning)g_statusBar->clearMessage();else g_statusBar->showMessage(ResultsFooterText());}
+=======
+    if(g_scanProgressBar){g_scanProgressBar->setVisible(scanning);if(scanning){unsigned percent=total?(unsigned)(((uint64_t)std::min(progress,total)*100u)/total):0;QString phase=g_scanPhase.load()==1?QStringLiteral("Discovering devices"):g_scanPhase.load()==2?QStringLiteral("Checking device details"):g_scanPhase.load()==3?QStringLiteral("Checking router"):QStringLiteral("Scanning");g_scanProgressBar->setRange(0,100);g_scanProgressBar->setValue((int)percent);g_scanProgressBar->setFormat(phase+QStringLiteral(" — %p%"));g_scanProgressBar->setToolTip(QString::number(percent)+QStringLiteral("%"));}else{g_scanProgressBar->setRange(0,100);g_scanProgressBar->setValue(0);g_scanProgressBar->setFormat(QStringLiteral("%p%"));}}
+    if(g_statusBar){g_statusBar->setVisible(scanning||!g_createdStatusBar);if(scanning){std::wstring message;{std::lock_guard<std::mutex> lock(g_dataMutex);message=g_scanMessage;}g_statusBar->showMessage(Q(message));}else g_statusBar->showMessage(ResultsFooterText());}
+>>>>>>> parent of d2e12cf (f)
 }
 void ShowCompletedProgressUi() {
     if(!g_scanProgressBar)return;
@@ -1521,6 +1530,9 @@ public:
 =======
         QStyleOptionViewItem adjusted=option;initStyleOption(&adjusted,index);adjusted.rect.adjust(24,0,0,0);QStyledItemDelegate::paint(painter,adjusted,index);
         painter->save();painter->setRenderHint(QPainter::SmoothPixmapTransform,true);painter->drawPixmap(QPoint(option.rect.left()+2,option.rect.center().y()-icon.height()/2),icon);painter->restore();
+<<<<<<< HEAD
+>>>>>>> parent of d2e12cf (f)
+=======
 >>>>>>> parent of d2e12cf (f)
     }
     QSize sizeHint(const QStyleOptionViewItem& option,const QModelIndex& index) const override {
@@ -2521,8 +2533,11 @@ void InstallQtTabs() {
     if(!g_ipMaskButton){auto* ipButton=new QToolButton(optionsToolbar);ipButton->setText(QStringLiteral("IP"));ipButton->setObjectName(QStringLiteral("aipsIpMask"));ipButton->setIcon(g_mainWidget->style()->standardIcon(QStyle::SP_ComputerIcon));ipButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);ipButton->setCheckable(true);ipButton->setChecked(g_useIpMask.load());ipButton->setToolTip(QStringLiteral("Include the active adapter's IP subnet."));optionsToolbar->addWidget(ipButton);g_ipMaskButton=ipButton;}
     if(!g_cMaskButton){auto* cButton=new QToolButton(optionsToolbar);cButton->setText(QStringLiteral("C"));cButton->setObjectName(QStringLiteral("aipsClassCMask"));cButton->setIcon(g_mainWidget->style()->standardIcon(QStyle::SP_DriveNetIcon));cButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);cButton->setCheckable(true);cButton->setChecked(g_useClassC.load());cButton->setToolTip(QStringLiteral("Include the local Class C subnet."));optionsToolbar->addWidget(cButton);g_cMaskButton=cButton;}
 <<<<<<< HEAD
+<<<<<<< HEAD
     if(g_originalScanButton){bool moved=false;for(auto* toolbar:g_mainWidget->findChildren<QToolBar*>()){for(auto* action:toolbar->actions()){if(toolbar->widgetForAction(action)!=g_originalScanButton)continue;if(toolbar!=optionsToolbar){toolbar->removeAction(action);optionsToolbar->addAction(action);}moved=true;break;}if(moved)break;}if(!moved)optionsToolbar->addWidget(g_originalScanButton);g_originalScanButton->setVisible(true);}
     if(!g_invisibleWindowsLabel){g_invisibleWindowsLabel=new QLabel(QStringLiteral("Invisible Windows Open: 0"),optionsToolbar);g_invisibleWindowsLabel->setObjectName(QStringLiteral("aipsInvisibleWindowsOpen"));g_invisibleWindowsLabel->setToolTip(QStringLiteral("Active hidden Edge renderers capturing hosted-page icons and previews."));optionsToolbar->addWidget(g_invisibleWindowsLabel);}
+=======
+>>>>>>> parent of d2e12cf (f)
 =======
 >>>>>>> parent of d2e12cf (f)
     g_showOfflineToggle=new QCheckBox(QStringLiteral("Show offline devices"),optionsToolbar);g_showOfflineToggle->setObjectName(QStringLiteral("aipsShowOffline"));g_showOfflineToggle->setChecked(g_showOfflineDevices.load());optionsToolbar->addWidget(g_showOfflineToggle);
@@ -2540,6 +2555,9 @@ void InstallQtTabs() {
 =======
     if(!g_scanProgressBar){g_scanProgressBar=new QProgressBar(g_statusBar);g_scanProgressBar->setObjectName(QStringLiteral("aipsScanProgress"));g_scanProgressBar->setTextVisible(true);g_scanProgressBar->setFixedWidth(340);g_statusBar->addPermanentWidget(g_scanProgressBar);}
     g_scanProgressBar->setRange(0,100);g_scanProgressBar->setValue(0);g_scanProgressBar->setVisible(false);
+<<<<<<< HEAD
+>>>>>>> parent of d2e12cf (f)
+=======
 >>>>>>> parent of d2e12cf (f)
     if(g_resultsView&&g_resultsView->model()){
         QAbstractItemModel* originalModel=g_resultsView->model();int originalColumns=originalModel->columnCount();
@@ -2557,7 +2575,11 @@ void InstallQtTabs() {
 
     QWidget* mapPage=new QWidget(g_mainTabs);auto* mapLayout=new QVBoxLayout(mapPage);auto* mapHeader=new QHBoxLayout();
 <<<<<<< HEAD
+<<<<<<< HEAD
     g_statusLabel=new QLabel(QStringLiteral("Run a scan from the toolbar to discover devices and their details."),mapPage);g_statusLabel->setObjectName(QStringLiteral("aipsStatus"));g_newColoringToggle=new QCheckBox(QStringLiteral("New Coloring"),mapPage);g_newColoringToggle->setObjectName(QStringLiteral("aipsNewColoring"));g_newColoringToggle->setChecked(g_newColoring.load());auto* rebuildMapButton=new QPushButton(QStringLiteral("Rebuild diagram"),mapPage);rebuildMapButton->setObjectName(QStringLiteral("aipsRebuildMap"));auto* fitMapButton=new QPushButton(QStringLiteral("Fit map"),mapPage);fitMapButton->setObjectName(QStringLiteral("aipsFitMap"));mapHeader->addWidget(g_statusLabel,1);mapHeader->addWidget(g_newColoringToggle);mapHeader->addWidget(rebuildMapButton);mapHeader->addWidget(fitMapButton);mapLayout->addLayout(mapHeader);
+=======
+    g_statusLabel=new QLabel(QStringLiteral("Run a scan with the original Results Scan button to discover devices and their details."),mapPage);g_statusLabel->setObjectName(QStringLiteral("aipsStatus"));auto* rebuildMapButton=new QPushButton(QStringLiteral("Rebuild diagram"),mapPage);rebuildMapButton->setObjectName(QStringLiteral("aipsRebuildMap"));auto* fitMapButton=new QPushButton(QStringLiteral("Fit map"),mapPage);fitMapButton->setObjectName(QStringLiteral("aipsFitMap"));mapHeader->addWidget(g_statusLabel,1);mapHeader->addWidget(rebuildMapButton);mapHeader->addWidget(fitMapButton);mapLayout->addLayout(mapHeader);
+>>>>>>> parent of d2e12cf (f)
 =======
     g_statusLabel=new QLabel(QStringLiteral("Run a scan with the original Results Scan button to discover devices and their details."),mapPage);g_statusLabel->setObjectName(QStringLiteral("aipsStatus"));auto* rebuildMapButton=new QPushButton(QStringLiteral("Rebuild diagram"),mapPage);rebuildMapButton->setObjectName(QStringLiteral("aipsRebuildMap"));auto* fitMapButton=new QPushButton(QStringLiteral("Fit map"),mapPage);fitMapButton->setObjectName(QStringLiteral("aipsFitMap"));mapHeader->addWidget(g_statusLabel,1);mapHeader->addWidget(rebuildMapButton);mapHeader->addWidget(fitMapButton);mapLayout->addLayout(mapHeader);
 >>>>>>> parent of d2e12cf (f)

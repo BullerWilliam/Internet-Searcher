@@ -42,7 +42,11 @@ try {
         "/OUT:$nativeOut\AIPSInsightsQt.dll", "/IMPLIB:$nativeOut\AIPSInsightsQt.lib", "/DEF:$moduleDef",
         (Join-Path $qtDevKit 'exports\Qt5Core.lib'), (Join-Path $qtDevKit 'exports\Qt5Gui.lib'), (Join-Path $qtDevKit 'exports\Qt5Widgets.lib'),
 <<<<<<< HEAD
+<<<<<<< HEAD
         'Comctl32.lib', 'Iphlpapi.lib', 'Ws2_32.lib', 'Winhttp.lib', 'Dnsapi.lib', 'Crypt32.lib', 'Ole32.lib', 'Windowscodecs.lib', 'User32.lib', 'Gdi32.lib'
+=======
+        'Comctl32.lib', 'Iphlpapi.lib', 'Ws2_32.lib', 'Winhttp.lib', 'Dnsapi.lib', 'User32.lib', 'Gdi32.lib'
+>>>>>>> parent of d2e12cf (f)
 =======
         'Comctl32.lib', 'Iphlpapi.lib', 'Ws2_32.lib', 'Winhttp.lib', 'Dnsapi.lib', 'User32.lib', 'Gdi32.lib'
 >>>>>>> parent of d2e12cf (f)
