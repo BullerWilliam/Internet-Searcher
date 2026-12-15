@@ -1164,11 +1164,12 @@ void DiscoverHostsQuickly(uint32_t first,uint32_t last) {
     for(unsigned i=0;i<workers;++i)threads.emplace_back([&](){
         HANDLE icmp=g_icmpDiscovery.load()?IcmpCreateFile():INVALID_HANDLE_VALUE;
         for(;;) {
-            uint32_t host=next.fetch_add(1);if(host>last)break;IN_ADDR address{};address.s_addr=htonl(host);unsigned char ttl=0;bool present=false;
+            if(g_cancelRequested.load())break;uint32_t host=next.fetch_add(1);if(host>last)break;IN_ADDR address{};address.s_addr=htonl(host);unsigned char ttl=0;bool present=false;
             std::wstring reportedName;
-            for(;;){while(PauseGate()){}ttl=0;bool pinged=g_icmpDiscovery.load()&&PingHost(address,icmp,&ttl);present=pinged||(g_tcpPresenceDiscovery.load()&&ProbePresencePorts(address));
+            for(;;){if(PauseOrCancelScan())break;ttl=0;bool pinged=g_icmpDiscovery.load()&&PingHost(address,icmp,&ttl);present=pinged||(g_tcpPresenceDiscovery.load()&&ProbePresencePorts(address));
                 if(!present&&g_udpDiscovery.load()){reportedName=NetbiosName(address,40);present=!reportedName.empty();if(!present){reportedName=SnmpSystemName(address,false,40);present=!reportedName.empty();}if(!present)present=ProbeDnsResponder(address,35);if(!present)present=ProbeNtpResponder(address,35);}
                 if(!g_pauseRequested.load())break;}
+            if(g_cancelRequested.load())break;
             if(present){Device device;device.ip=IpToString(address);device.name=reportedName.empty()?device.ip:reportedName;device.online=true;device.observed=true;device.ttl=ttl;device.type=InferDeviceType(device);
                 MergeDiscoveredDevices({device});PostMessageW(g_main,kDevicesChangedMessage,0,0);}
             unsigned done=++g_scanProgress,total=g_scanTotal.load(),stride=std::max(1u,total/80u);if(done%stride==0||done>=total)PublishScanPhase(1,L"Discovering devices across the selected range",done,total,first,last);
@@ -1210,13 +1211,14 @@ bool RunOriginalConsoleScan(const std::wstring& cidr,std::wstring& error) {
     const unsigned addressCount=(unsigned)(last-first+1);g_scanTotal=addressCount;g_scanProgress=0;g_scanPhase=1;PublishScanPhase(1,L"Discovering devices across the selected range",0,addressCount,first,last);
     std::atomic<size_t> next{0};std::atomic<bool> anySuccess{false};std::atomic<unsigned> completed{0};std::mutex errorMutex;
     std::thread quickDiscovery([first,last](){DiscoverHostsQuickly(first,last);});
-    std::thread identityDiscovery([first,last](){if(!g_upnpDiscovery.load())return;for(const auto& device:DiscoverUpnpDevices()){while(PauseGate()){}IN_ADDR address{};if(InetPtonW(AF_INET,device.ip.c_str(),&address)!=1)continue;uint32_t host=ntohl(address.S_un.S_addr);if(host<first||host>last)continue;MergeDiscoveredDevices({device});PostMessageW(g_main,kDevicesChangedMessage,0,0);}});
-    std::thread mdnsDiscovery([first,last](){if(!g_mdnsDiscovery.load())return;for(const auto& device:DiscoverMdnsDevices()){while(PauseGate()){}IN_ADDR address{};if(InetPtonW(AF_INET,device.ip.c_str(),&address)!=1)continue;uint32_t host=ntohl(address.S_un.S_addr);if(host<first||host>last)continue;MergeDiscoveredDevices({device});PostMessageW(g_main,kDevicesChangedMessage,0,0);}});
-    std::thread wsdDiscovery([first,last](){if(!g_wsdDiscovery.load())return;for(const auto& device:DiscoverWsdDevices()){while(PauseGate()){}IN_ADDR address{};if(InetPtonW(AF_INET,device.ip.c_str(),&address)!=1)continue;uint32_t host=ntohl(address.S_un.S_addr);if(host<first||host>last)continue;MergeDiscoveredDevices({device});PostMessageW(g_main,kDevicesChangedMessage,0,0);}});
+    std::thread identityDiscovery([first,last](){if(!g_upnpDiscovery.load())return;for(const auto& device:DiscoverUpnpDevices()){if(PauseOrCancelScan())break;IN_ADDR address{};if(InetPtonW(AF_INET,device.ip.c_str(),&address)!=1)continue;uint32_t host=ntohl(address.S_un.S_addr);if(host<first||host>last)continue;MergeDiscoveredDevices({device});PostMessageW(g_main,kDevicesChangedMessage,0,0);}});
+    std::thread mdnsDiscovery([first,last](){if(!g_mdnsDiscovery.load())return;for(const auto& device:DiscoverMdnsDevices()){if(PauseOrCancelScan())break;IN_ADDR address{};if(InetPtonW(AF_INET,device.ip.c_str(),&address)!=1)continue;uint32_t host=ntohl(address.S_un.S_addr);if(host<first||host>last)continue;MergeDiscoveredDevices({device});PostMessageW(g_main,kDevicesChangedMessage,0,0);}});
+    std::thread wsdDiscovery([first,last](){if(!g_wsdDiscovery.load())return;for(const auto& device:DiscoverWsdDevices()){if(PauseOrCancelScan())break;IN_ADDR address{};if(InetPtonW(AF_INET,device.ip.c_str(),&address)!=1)continue;uint32_t host=ntohl(address.S_un.S_addr);if(host<first||host>last)continue;MergeDiscoveredDevices({device});PostMessageW(g_main,kDevicesChangedMessage,0,0);}});
     unsigned workerCount=g_useOriginalEngine.load()?(unsigned)std::min<size_t>(8,chunks.size()):0;std::vector<std::thread> workers;workers.reserve(workerCount);if(!g_useOriginalEngine.load())anySuccess=true;
     for(unsigned worker=0;worker<workerCount;++worker)workers.emplace_back([&](){
-        for(;;){size_t index=next.fetch_add(1);if(index>=chunks.size())break;while(PauseGate()){}std::vector<Device> found;std::wstring chunkError;bool success=false;
-            for(;;){success=RunOriginalConsoleScanBatch(FormatRange(chunks[index].first,chunks[index].last),found,chunkError);if(!g_pauseRequested.load())break;found.clear();chunkError.clear();while(PauseGate()){} }
+        for(;;){if(g_cancelRequested.load())break;size_t index=next.fetch_add(1);if(index>=chunks.size())break;if(PauseOrCancelScan())break;std::vector<Device> found;std::wstring chunkError;bool success=false;
+            for(;;){if(g_cancelRequested.load())break;success=RunOriginalConsoleScanBatch(FormatRange(chunks[index].first,chunks[index].last),found,chunkError);if(g_cancelRequested.load()||!g_pauseRequested.load())break;found.clear();chunkError.clear();if(PauseOrCancelScan())break; }
+            if(g_cancelRequested.load())break;
             if(success)anySuccess=true;if(!chunkError.empty()){std::lock_guard<std::mutex> lock(errorMutex);if(error.empty())error=chunkError;}
             if(!found.empty()){MergeDiscoveredDevices(found);PostMessageW(g_main,kDevicesChangedMessage,0,0);}
             ++completed;
@@ -1227,6 +1229,7 @@ bool RunOriginalConsoleScan(const std::wstring& cidr,std::wstring& error) {
     identityDiscovery.join();
     mdnsDiscovery.join();
     wsdDiscovery.join();
+    if(g_cancelRequested.load()){error=L"Scan cancelled by user.";return false;}
     DiscoverArpNeighbors(first,last);
     PublishScanPhase(1,L"Device discovery complete",addressCount,addressCount,first,last);
     if(!anySuccess&&error.empty())error=L"The original scanner did not complete any scan batches.";
@@ -1239,13 +1242,14 @@ bool RunOriginalConsoleScan(const std::wstring& cidr,std::wstring& error) {
     const unsigned detailTotal=(unsigned)std::max<size_t>(1,discovered.size());PublishScanPhase(2,L"Checking device names, services, shared folders and hosted pages",0,detailTotal,first,last);
     std::atomic<size_t> nextDetail{0};std::atomic<unsigned> completedDetails{0};unsigned detailWorkers=(unsigned)std::min<size_t>(32,discovered.size());std::vector<std::thread> detailThreads;detailThreads.reserve(detailWorkers);
     for(unsigned worker=0;worker<detailWorkers;++worker)detailThreads.emplace_back([&](){
-        for(;;){size_t index=nextDetail.fetch_add(1);if(index>=discovered.size())break;while(PauseGate()){}Device details=discovered[index];EnrichDevice(details);if(g_pauseRequested.load()){while(PauseGate()){}details=discovered[index];EnrichDevice(details);}MergeDiscoveredDevices({details});PostMessageW(g_main,kDevicesChangedMessage,0,0);
+        for(;;){if(g_cancelRequested.load())break;size_t index=nextDetail.fetch_add(1);if(index>=discovered.size())break;if(PauseOrCancelScan())break;Device details=discovered[index];EnrichDevice(details);if(g_cancelRequested.load())break;if(g_pauseRequested.load()){if(PauseOrCancelScan())break;details=discovered[index];EnrichDevice(details);}if(g_cancelRequested.load())break;MergeDiscoveredDevices({details});PostMessageW(g_main,kDevicesChangedMessage,0,0);
             unsigned done=++completedDetails;unsigned stride=std::max(1u,detailTotal/80u);if(done%stride==0||done>=detailTotal)PublishScanPhase(2,L"Checking device names, services, shared folders and hosted pages",done,detailTotal,first,last);
         }
     });
     for(auto& worker:detailThreads)worker.join();
+    if(g_cancelRequested.load()){error=L"Scan cancelled by user.";return false;}
     if(discovered.empty())PublishScanPhase(2,L"Device details complete (no online devices)",1,1,first,last);
-    PublishScanPhase(3,L"Checking router response, metadata and hosted pages",0,1002,first,last);while(g_routerChecking.load()){while(PauseGate()){}Sleep(25);}bool expectedRouter=false;if(g_routerChecking.compare_exchange_strong(expectedRouter,true)){CheckRouter(first,last);g_routerChecking=false;PostMessageW(g_main,kRouterFinishedMessage,0,0);}
+    PublishScanPhase(3,L"Checking router response, metadata and hosted pages",0,g_trancoSiteLimit.load()+2,first,last);while(g_routerChecking.load()){if(PauseOrCancelScan())break;Sleep(25);}if(g_cancelRequested.load()){error=L"Scan cancelled by user.";return false;}bool expectedRouter=false;if(g_routerChecking.compare_exchange_strong(expectedRouter,true)){CheckRouter(first,last);g_routerChecking=false;PostMessageW(g_main,kRouterFinishedMessage,0,0);}if(g_cancelRequested.load()){error=L"Scan cancelled by user.";return false;}
     return anySuccess.load();
 }
 
@@ -1895,13 +1899,14 @@ std::wstring HttpGet(const std::wstring& host, INTERNET_PORT port, const std::ws
     HINTERNET connection=WinHttpConnect(session,host.c_str(),port,0);
     HINTERNET request=connection?WinHttpOpenRequest(connection,L"GET",path.c_str(),nullptr,WINHTTP_NO_REFERER,
                            WINHTTP_DEFAULT_ACCEPT_TYPES,secure?WINHTTP_FLAG_SECURE:0):nullptr;
+    auto tracked=TrackHttpRequest(request);
     std::wstring body;
-    if(request&&WinHttpSendRequest(request,WINHTTP_NO_ADDITIONAL_HEADERS,0,WINHTTP_NO_REQUEST_DATA,0,0,0)&&WinHttpReceiveResponse(request,nullptr)){
+    if(request&&HttpRequestOpen(tracked)&&WinHttpSendRequest(request,WINHTTP_NO_ADDITIONAL_HEADERS,0,WINHTTP_NO_REQUEST_DATA,0,0,0)&&WinHttpReceiveResponse(request,nullptr)){
         wchar_t status[16]{};DWORD bytes=sizeof(status);
         if(WinHttpQueryHeaders(request,WINHTTP_QUERY_STATUS_CODE,WINHTTP_HEADER_NAME_BY_INDEX,status,&bytes,WINHTTP_NO_HEADER_INDEX))body=status;
         if(finalUrlOut){DWORD urlBytes=0;WinHttpQueryOption(request,WINHTTP_OPTION_URL,nullptr,&urlBytes);if(GetLastError()==ERROR_INSUFFICIENT_BUFFER&&urlBytes>=sizeof(wchar_t)){std::vector<wchar_t> buffer((urlBytes/sizeof(wchar_t))+1);DWORD supplied=urlBytes;if(WinHttpQueryOption(request,WINHTTP_OPTION_URL,buffer.data(),&supplied))*finalUrlOut=Trim(buffer.data());}}
     }
-    if(request)WinHttpCloseHandle(request);if(connection)WinHttpCloseHandle(connection);WinHttpCloseHandle(session);return body;
+    if(request)CloseHttpRequest(request,tracked);if(connection)WinHttpCloseHandle(connection);WinHttpCloseHandle(session);return body;
 }
 std::wstring DevicePageUrl(const std::wstring& host,unsigned short port,const std::wstring& path,bool secure) {
     std::wstring url=secure?L"https://":L"http://";url+=host;
@@ -2010,14 +2015,14 @@ std::wstring HttpGetBody(const std::wstring& url,DWORD timeoutMs,std::wstring* f
     bool secure=parts.nScheme==INTERNET_SCHEME_HTTPS;INTERNET_PORT port=parts.nPort;
     HINTERNET session=WinHttpOpen(L"Advanced IP Scanner insights/1.0",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0);
     if(!session)return L"";WinHttpSetTimeouts(session,(int)timeoutMs,(int)timeoutMs,(int)timeoutMs,(int)timeoutMs);HINTERNET connection=WinHttpConnect(session,hostText.c_str(),port,0);
-    HINTERNET request=connection?WinHttpOpenRequest(connection,L"GET",pathText.c_str(),nullptr,WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT_TYPES,secure?WINHTTP_FLAG_SECURE:0):nullptr;EnableHttpContentDecompression(request);
+    HINTERNET request=connection?WinHttpOpenRequest(connection,L"GET",pathText.c_str(),nullptr,WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT_TYPES,secure?WINHTTP_FLAG_SECURE:0):nullptr;auto tracked=TrackHttpRequest(request);EnableHttpContentDecompression(request);
     std::string body;
-    if(request&&WinHttpSendRequest(request,WINHTTP_NO_ADDITIONAL_HEADERS,0,WINHTTP_NO_REQUEST_DATA,0,0,0)&&WinHttpReceiveResponse(request,nullptr)){
+    if(request&&HttpRequestOpen(tracked)&&WinHttpSendRequest(request,WINHTTP_NO_ADDITIONAL_HEADERS,0,WINHTTP_NO_REQUEST_DATA,0,0,0)&&WinHttpReceiveResponse(request,nullptr)){
         if(statusOut){wchar_t status[16]{};DWORD bytes=sizeof(status);if(WinHttpQueryHeaders(request,WINHTTP_QUERY_STATUS_CODE,WINHTTP_HEADER_NAME_BY_INDEX,status,&bytes,WINHTTP_NO_HEADER_INDEX))*statusOut=status;}
         if(finalUrlOut){DWORD bytes=0;WinHttpQueryOption(request,WINHTTP_OPTION_URL,nullptr,&bytes);if(GetLastError()==ERROR_INSUFFICIENT_BUFFER&&bytes){std::wstring effective(bytes/sizeof(wchar_t),L'\0');if(WinHttpQueryOption(request,WINHTTP_OPTION_URL,&effective[0],&bytes)){if(!effective.empty()&&effective.back()==L'\0')effective.pop_back();*finalUrlOut=std::move(effective);}}}
         DWORD available=0;bodyLimit=std::max<size_t>(1,std::min<size_t>(bodyLimit,1024*1024));while(WinHttpQueryDataAvailable(request,&available)&&available&&body.size()<bodyLimit){DWORD chunk=(DWORD)std::min<size_t>(available,bodyLimit-body.size());size_t old=body.size();body.resize(old+chunk);DWORD read=0;if(!WinHttpReadData(request,&body[old],chunk,&read)){body.resize(old);break;}body.resize(old+read);}
     }
-    if(request)WinHttpCloseHandle(request);if(connection)WinHttpCloseHandle(connection);WinHttpCloseHandle(session);
+    if(request)CloseHttpRequest(request,tracked);if(connection)WinHttpCloseHandle(connection);WinHttpCloseHandle(session);
     if(body.empty())return L"";std::wstring result=Utf8ToWide(body);if(result.empty()){int count=MultiByteToWideChar(CP_ACP,0,body.data(),(int)body.size(),nullptr,0);result.resize(count);if(count)MultiByteToWideChar(CP_ACP,0,body.data(),(int)body.size(),&result[0],count);}return result;
 }
 std::wstring XmlTag(const std::wstring& xml,const std::wstring& tag) {
@@ -2170,12 +2175,12 @@ std::vector<unsigned char> HttpGetBytes(const std::wstring& url,std::wstring* fi
     URL_COMPONENTSW parts{};parts.dwStructSize=sizeof(parts);wchar_t host[256]{},path[2048]{};parts.lpszHostName=host;parts.dwHostNameLength=_countof(host);parts.lpszUrlPath=path;parts.dwUrlPathLength=_countof(path);
     if(!WinHttpCrackUrl(url.c_str(),(DWORD)url.size(),0,&parts))return {};std::wstring hostText(host,parts.dwHostNameLength),pathText(path,parts.dwUrlPathLength);if(pathText.empty())pathText=L"/";if(parts.dwExtraInfoLength&&parts.lpszExtraInfo)pathText.append(parts.lpszExtraInfo,parts.dwExtraInfoLength);
     HINTERNET session=WinHttpOpen(L"Advanced IP Scanner insights/1.0",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0);if(!session)return {};WinHttpSetTimeouts(session,1200,1200,1200,1200);
-    HINTERNET connection=WinHttpConnect(session,hostText.c_str(),parts.nPort,0);HINTERNET request=connection?WinHttpOpenRequest(connection,L"GET",pathText.c_str(),nullptr,WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT_TYPES,parts.nScheme==INTERNET_SCHEME_HTTPS?WINHTTP_FLAG_SECURE:0):nullptr;EnableHttpContentDecompression(request);
-    std::vector<unsigned char> bytes;if(request&&WinHttpSendRequest(request,WINHTTP_NO_ADDITIONAL_HEADERS,0,WINHTTP_NO_REQUEST_DATA,0,0,0)&&WinHttpReceiveResponse(request,nullptr)){
+    HINTERNET connection=WinHttpConnect(session,hostText.c_str(),parts.nPort,0);HINTERNET request=connection?WinHttpOpenRequest(connection,L"GET",pathText.c_str(),nullptr,WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT_TYPES,parts.nScheme==INTERNET_SCHEME_HTTPS?WINHTTP_FLAG_SECURE:0):nullptr;auto tracked=TrackHttpRequest(request);EnableHttpContentDecompression(request);
+    std::vector<unsigned char> bytes;if(request&&HttpRequestOpen(tracked)&&WinHttpSendRequest(request,WINHTTP_NO_ADDITIONAL_HEADERS,0,WINHTTP_NO_REQUEST_DATA,0,0,0)&&WinHttpReceiveResponse(request,nullptr)){
         if(finalUrlOut){DWORD urlBytes=0;WinHttpQueryOption(request,WINHTTP_OPTION_URL,nullptr,&urlBytes);if(GetLastError()==ERROR_INSUFFICIENT_BUFFER&&urlBytes>=sizeof(wchar_t)){std::vector<wchar_t> buffer((urlBytes/sizeof(wchar_t))+1);DWORD supplied=urlBytes;if(WinHttpQueryOption(request,WINHTTP_OPTION_URL,buffer.data(),&supplied))*finalUrlOut=Trim(buffer.data());}}
         DWORD available=0;while(bytes.size()<512*1024&&WinHttpQueryDataAvailable(request,&available)&&available){DWORD chunk=(DWORD)std::min<size_t>(available,512*1024-bytes.size());size_t old=bytes.size();bytes.resize(old+chunk);DWORD read=0;if(!WinHttpReadData(request,bytes.data()+old,chunk,&read)){bytes.resize(old);break;}bytes.resize(old+read);}
     }
-    if(request)WinHttpCloseHandle(request);if(connection)WinHttpCloseHandle(connection);WinHttpCloseHandle(session);return bytes;
+    if(request)CloseHttpRequest(request,tracked);if(connection)WinHttpCloseHandle(connection);WinHttpCloseHandle(session);return bytes;
 }
 std::vector<QString> FaviconUrls(const std::wstring& url,const std::wstring& html) {
     struct Candidate{int score;QString url;};std::vector<Candidate> ranked;QUrl pageUrl(Q(url));if(!pageUrl.isValid())return {};
@@ -2487,6 +2492,7 @@ std::wstring SelectedScanRange() {
     return first==UINT32_MAX?L"":FormatRange(first,last);
 }
 void NotifyNoScanMaskSelected() {if(g_statusBar)g_statusBar->showMessage(QStringLiteral("Select IP or C before scanning."),4000);}
+void RunScanButtonAction() {if(g_scanning.load()){RequestScanCancel();return;}std::wstring range=SelectedScanRange();if(range.empty())NotifyNoScanMaskSelected();else BeginScan(range);}
 class ScanButtonFilter final : public QObject {
 public:
     explicit ScanButtonFilter(QObject* parent=nullptr):QObject(parent){}
@@ -2494,9 +2500,9 @@ protected:
     bool eventFilter(QObject* watched,QEvent* event) override {
         if(watched!=g_originalScanButton)return QObject::eventFilter(watched,event);
         if(event->type()==QEvent::MouseButtonPress||event->type()==QEvent::MouseButtonDblClick){auto* mouse=static_cast<QMouseEvent*>(event);if(mouse->button()!=Qt::LeftButton)return QObject::eventFilter(watched,event);QSignalBlocker blockSignals(g_originalScanButton);g_originalScanButton->setDown(true);return true;}
-        if(event->type()==QEvent::MouseButtonRelease){auto* mouse=static_cast<QMouseEvent*>(event);if(mouse->button()!=Qt::LeftButton)return QObject::eventFilter(watched,event);{QSignalBlocker blockSignals(g_originalScanButton);g_originalScanButton->setDown(false);}std::wstring range=SelectedScanRange();if(range.empty())NotifyNoScanMaskSelected();else BeginScan(range);return true;}
-        if(event->type()==QEvent::KeyPress||event->type()==QEvent::KeyRelease){auto* key=static_cast<QKeyEvent*>(event);if(key->key()!=Qt::Key_Space&&key->key()!=Qt::Key_Return&&key->key()!=Qt::Key_Enter)return QObject::eventFilter(watched,event);if(event->type()==QEvent::KeyPress){QSignalBlocker blockSignals(g_originalScanButton);g_originalScanButton->setDown(true);return true;}{QSignalBlocker blockSignals(g_originalScanButton);g_originalScanButton->setDown(false);}std::wstring range=SelectedScanRange();if(range.empty())NotifyNoScanMaskSelected();else BeginScan(range);return true;}
-        if(event->type()==QEvent::Shortcut){std::wstring range=SelectedScanRange();if(range.empty())NotifyNoScanMaskSelected();else BeginScan(range);return true;}
+        if(event->type()==QEvent::MouseButtonRelease){auto* mouse=static_cast<QMouseEvent*>(event);if(mouse->button()!=Qt::LeftButton)return QObject::eventFilter(watched,event);{QSignalBlocker blockSignals(g_originalScanButton);g_originalScanButton->setDown(false);}RunScanButtonAction();return true;}
+        if(event->type()==QEvent::KeyPress||event->type()==QEvent::KeyRelease){auto* key=static_cast<QKeyEvent*>(event);if(key->key()!=Qt::Key_Space&&key->key()!=Qt::Key_Return&&key->key()!=Qt::Key_Enter)return QObject::eventFilter(watched,event);if(event->type()==QEvent::KeyPress){QSignalBlocker blockSignals(g_originalScanButton);g_originalScanButton->setDown(true);return true;}{QSignalBlocker blockSignals(g_originalScanButton);g_originalScanButton->setDown(false);}RunScanButtonAction();return true;}
+        if(event->type()==QEvent::Shortcut){RunScanButtonAction();return true;}
         return QObject::eventFilter(watched,event);
     }
 };
@@ -2735,8 +2741,10 @@ void PublishScanStatus(const std::wstring& status) {
     PostMessageW(g_main,kScanStatusMessage,0,0);
 }
 void BeginScan(const std::wstring& range) {
+    if(g_scanning.load()){RequestScanCancel();return;}
     uint32_t first=0,last=0;if(!ParseScanRange(range,first,last))return;
     bool expected=false;if(!g_scanning.compare_exchange_strong(expected,true))return;
+    g_cancelRequested=false;
     g_pauseRequested=false;g_pauseReplay=false;g_pauseCondition.notify_all();if(g_pauseButton){if(g_pauseButton!=g_originalPauseButton)g_pauseButton->setText(QStringLiteral("Pause"));g_pauseButton->setToolTip(QStringLiteral("Pause the current scan."));g_pauseButton->setChecked(false);g_pauseButton->setEnabled(true);}
     {
         std::lock_guard<std::mutex> lock(g_dataMutex);
@@ -2750,8 +2758,10 @@ void BeginScan(const std::wstring& range) {
     if(g_resultsSortProxy)g_resultsSortProxy->invalidateFilter();RefreshTable();if(g_mapScene)RefreshMap();RefreshRouterPage();RefreshPrinterTable();
     std::thread([range](){
         std::wstring error;bool ok=RunOriginalConsoleScan(range,error);
-        {std::lock_guard<std::mutex> lock(g_dataMutex);g_scanMessage=ok?(error.empty()?L"Scan finished.":L"Scan finished with some incomplete batches: "+error):error;}
-        g_scanning=false;g_pauseRequested=false;g_pauseCondition.notify_all();
+        const bool cancelled=g_cancelRequested.load();
+        {std::lock_guard<std::mutex> lock(g_dataMutex);if(cancelled){g_devices.clear();g_hostedPageMetadata.clear();g_routerPages.clear();g_routerMetadata.clear();g_routerAccessChecks.clear();g_routerVendor=L"Unknown vendor";g_routerModel.clear();g_routerResponseTime=L"Not measured";g_routerMac.clear();g_routerSiteListVersion=L"Not checked";g_routerCheckStatus=L"Scan cancelled.";g_scanMessage=L"Scan cancelled. Partial results cleared.";}else g_scanMessage=ok?(error.empty()?L"Scan finished.":L"Scan finished with some incomplete batches: "+error):error;}
+        if(cancelled){g_mapPositions.clear();g_mapUserNavigated=false;g_routerSiteCheckProgress=0;g_routerSiteCheckTotal=0;g_routerSiteTimeoutCount=0;g_routerSiteBlockedCount=0;}
+        g_scanning=false;g_cancelRequested=false;g_routerSiteCheckRunning=false;g_pauseRequested=false;g_pauseCondition.notify_all();
         PostMessageW(g_main,kScanFinishedMessage,ok?1:0,0);
     }).detach();
 }
