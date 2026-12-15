@@ -61,6 +61,7 @@
 #include <QtWidgets/QComboBox>
 #include <QtWidgets/QDialog>
 #include <QtWidgets/QScrollArea>
+#include <QtWidgets/QSpinBox>
 #include <QtWidgets/QGroupBox>
 #include <QtWidgets/QDialogButtonBox>
 #include <QtWidgets/QTextBrowser>
@@ -159,6 +160,8 @@ std::atomic<bool> g_useOriginalEngine{true},g_icmpDiscovery{true},g_tcpPresenceD
 std::atomic<bool> g_upnpDiscovery{true},g_mdnsDiscovery{true},g_wsdDiscovery{true},g_udpDiscovery{true},g_arpDiscovery{true};
 std::atomic<bool> g_hostnameDiscovery{true},g_hostedPageScan{true},g_sharedFolderScan{true},g_printerMetadataScan{true};
 std::atomic<bool> g_routerMetadataScan{true},g_pagePreviewCapture{true},g_pauseRequested{false};
+std::atomic<bool> g_checkBlockedUrls{true},g_cancelRequested{false};
+std::atomic<unsigned> g_trancoSiteLimit{1000};
 std::atomic<bool> g_newColoring{false};
 std::atomic<bool> g_optimizeSpeed{true};
 std::atomic<bool> g_nameDns{true},g_nameNetbios{true},g_nameLlmnr{true},g_nameMdns{true},g_nameSnmp{true},g_nameSmb{true},g_nameBanners{true};
@@ -167,6 +170,34 @@ std::atomic<bool> g_osIOS{true},g_osMacOS{true},g_osWindows{true},g_osAndroid{tr
 std::mutex g_pauseMutex;
 std::condition_variable g_pauseCondition;
 std::atomic<bool> g_pauseReplay{false};
+struct TrackedHttpRequest { HINTERNET handle=nullptr;std::atomic<bool> closed{false}; };
+std::mutex g_activeHttpMutex;
+std::vector<std::shared_ptr<TrackedHttpRequest>> g_activeHttpRequests;
+std::mutex g_activeScanProcessMutex;
+std::set<HANDLE> g_activeScanProcesses;
+std::shared_ptr<TrackedHttpRequest> TrackHttpRequest(HINTERNET handle) {
+    if(!handle||!g_scanning.load())return {};
+    auto tracked=std::make_shared<TrackedHttpRequest>();tracked->handle=handle;
+    std::lock_guard<std::mutex> lock(g_activeHttpMutex);
+    if(g_cancelRequested.load()){tracked->closed=true;WinHttpCloseHandle(handle);}else g_activeHttpRequests.push_back(tracked);
+    return tracked;
+}
+bool HttpRequestOpen(const std::shared_ptr<TrackedHttpRequest>& tracked) {return !tracked||!tracked->closed.load();}
+void CloseHttpRequest(HINTERNET handle,const std::shared_ptr<TrackedHttpRequest>& tracked) {
+    if(!handle)return;if(!tracked){WinHttpCloseHandle(handle);return;}
+    bool close=!tracked->closed.exchange(true);
+    {std::lock_guard<std::mutex> lock(g_activeHttpMutex);g_activeHttpRequests.erase(std::remove(g_activeHttpRequests.begin(),g_activeHttpRequests.end(),tracked),g_activeHttpRequests.end());}
+    if(close)WinHttpCloseHandle(handle);
+}
+void CancelActiveHttpRequests() {
+    std::lock_guard<std::mutex> lock(g_activeHttpMutex);
+    for(const auto& tracked:g_activeHttpRequests)if(tracked&&!tracked->closed.exchange(true))WinHttpCloseHandle(tracked->handle);
+    g_activeHttpRequests.clear();
+}
+void CancelActiveScanProcesses() {
+    std::lock_guard<std::mutex> lock(g_activeScanProcessMutex);
+    for(HANDLE process:g_activeScanProcesses)if(process)TerminateProcess(process,ERROR_CANCELLED);
+}
 
 struct Device {
     std::wstring ip, name, type, os, mac, vendor, model, user, printerInfo;
@@ -219,6 +250,9 @@ int g_mapDeviceColumns=1;
 const qreal kMapScanRowStep=760;
 QTextBrowser* g_routerInfo = nullptr;
 QLabel* g_routerStatusLabel = nullptr;
+QLineEdit* g_routerBlockedSearch = nullptr;
+QLabel* g_routerSiteProgressLabel = nullptr;
+QProgressBar* g_routerSiteProgressBar = nullptr;
 QPushButton* g_routerButton = nullptr;
 QAbstractButton* g_globalScanButton = nullptr;
 QCheckBox* g_newColoringToggle = nullptr;
@@ -267,11 +301,14 @@ std::wstring g_routerModel;
 std::wstring g_routerCheckStatus = L"Router has not been checked.";
 std::vector<std::wstring> g_routerPages;
 std::vector<std::wstring> g_routerAccessChecks;
+std::wstring g_routerSiteListVersion=L"Not checked";
 int g_mapTabIndex = -1, g_routerTabIndex = -1, g_printerTabIndex = -1;
 std::atomic<bool> g_showOfflineDevices{false};
 std::atomic<bool> g_useIpMask{true},g_useClassC{true};
 std::atomic<bool> g_extensionReady{false};
 std::atomic<bool> g_routerChecking{false};
+std::atomic<unsigned> g_routerSiteCheckProgress{0},g_routerSiteCheckTotal{0},g_routerSiteTimeoutCount{0},g_routerSiteBlockedCount{0};
+std::atomic<bool> g_routerSiteCheckRunning{false};
 std::atomic<unsigned> g_resultsProxyRows{0};
 std::atomic<unsigned> g_resultsProxyColumns{0};
 std::atomic<unsigned> g_resultsVisibleRows{0};
@@ -279,7 +316,7 @@ std::atomic<bool> g_resultsWidgetVisible{false};
 std::wstring g_routerResponseTime = L"Not measured";
 std::wstring g_routerMac;
 std::vector<std::wstring> g_routerMetadata;
-void CheckRouter();
+void CheckRouter(uint32_t first=0,uint32_t last=0);
 std::map<QString, QPointF> g_mapPositions;
 std::atomic<bool> g_mapUserNavigated{false};
 bool g_mapLayoutUpdating=false;
@@ -990,7 +1027,7 @@ bool PauseGate() {
     return true;
 }
 void ToggleScanPause() {
-    if(!g_scanning.load())return;
+    if(!g_scanning.load()||g_cancelRequested.load())return;
     bool paused=g_pauseRequested.load();
     if(paused){g_pauseRequested=false;g_pauseReplay=true;g_pauseCondition.notify_all();}
     else g_pauseRequested=true;
@@ -999,8 +1036,21 @@ void ToggleScanPause() {
     if(g_pauseButton){if(g_pauseButton!=g_originalPauseButton)g_pauseButton->setText(paused?QStringLiteral("Pause"):QStringLiteral("Resume"));g_pauseButton->setToolTip(paused?QStringLiteral("Pause the current scan."):QStringLiteral("Resume and repeat the interrupted step."));g_pauseButton->setChecked(!paused);}
     if(g_originalPauseButton&&g_originalPauseButton!=g_pauseButton)g_originalPauseButton->setToolTip(paused?QStringLiteral("Pause the current scan."):QStringLiteral("Resume and repeat the interrupted step."));
 }
+bool PauseOrCancelScan() {
+    while(g_pauseRequested.load()&&!g_cancelRequested.load())PauseGate();
+    return g_cancelRequested.load();
+}
+void RequestScanCancel() {
+    if(!g_scanning.load()||g_cancelRequested.exchange(true))return;
+    g_pauseRequested=false;g_pauseReplay=false;g_pauseCondition.notify_all();
+    {std::lock_guard<std::mutex> lock(g_dataMutex);g_scanMessage=L"Stopping scan and clearing partial results…";}
+    if(g_originalScanButton){g_originalScanButton->setText(QStringLiteral("Stopping…"));g_originalScanButton->setEnabled(false);}
+    if(g_pauseButton)g_pauseButton->setEnabled(false);
+    PostMessageW(g_main,kScanStatusMessage,0,0);
+    CancelActiveScanProcesses();CancelActiveHttpRequests();
+}
 void InspectDeviceDetails(Device& device);
-std::wstring HttpGetBody(const std::wstring& url,DWORD timeoutMs=1500,std::wstring* finalUrlOut=nullptr,std::wstring* statusOut=nullptr);
+std::wstring HttpGetBody(const std::wstring& url,DWORD timeoutMs=1500,std::wstring* finalUrlOut=nullptr,std::wstring* statusOut=nullptr,size_t bodyLimit=1024*1024);
 std::vector<unsigned char> HttpGetBytes(const std::wstring& url,std::wstring* finalUrlOut=nullptr);
 std::wstring XmlTag(const std::wstring& xml,const std::wstring& tag);
 std::vector<Device> DiscoverUpnpDevices();
@@ -1008,6 +1058,7 @@ std::vector<Device> DiscoverMdnsDevices();
 std::vector<Device> DiscoverWsdDevices();
 
 bool RunOriginalConsoleScanBatch(const std::wstring& inputRange,std::vector<Device>& devices,std::wstring& error) {
+    if(g_cancelRequested.load())return false;
     std::wstring range=inputRange.find(L'/')==std::wstring::npos?inputRange:ToOriginalRange(inputRange);if(range.empty()){error=L"Enter an IPv4 CIDR range from /20 through /32.";return false;}
     wchar_t module[MAX_PATH]{};DWORD len=GetModuleFileNameW(nullptr,module,MAX_PATH);if(!len||len>=MAX_PATH){error=L"Could not locate the original scanner.";return false;}
     std::wstring appPath(module);std::wstring folder=appPath.substr(0,appPath.find_last_of(L"\\/"));
@@ -1021,7 +1072,10 @@ bool RunOriginalConsoleScanBatch(const std::wstring& inputRange,std::vector<Devi
     if(!CreateProcessW(console.c_str(),mutableCommand.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,folder.c_str(),&startup,&process)){
         error=L"Could not start Advanced IP Scanner's original console engine.";return false;
     }
+    {std::lock_guard<std::mutex> lock(g_activeScanProcessMutex);if(g_cancelRequested.load())TerminateProcess(process.hProcess,ERROR_CANCELLED);else g_activeScanProcesses.insert(process.hProcess);}
     DWORD wait=WaitForSingleObject(process.hProcess,INFINITE);
+    {std::lock_guard<std::mutex> lock(g_activeScanProcessMutex);g_activeScanProcesses.erase(process.hProcess);}
+    if(g_cancelRequested.load()){CloseHandle(process.hThread);CloseHandle(process.hProcess);DeleteFileW(output.c_str());error=L"Scan cancelled by user.";return false;}
     if(wait!=WAIT_OBJECT_0){CloseHandle(process.hThread);CloseHandle(process.hProcess);DeleteFileW(output.c_str());error=L"The original scanner process could not be collected for range "+range+L".";return false;}
     DWORD exitCode=1;GetExitCodeProcess(process.hProcess,&exitCode);CloseHandle(process.hThread);CloseHandle(process.hProcess);
     HANDLE file=CreateFileW(output.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
@@ -1191,7 +1245,7 @@ bool RunOriginalConsoleScan(const std::wstring& cidr,std::wstring& error) {
     });
     for(auto& worker:detailThreads)worker.join();
     if(discovered.empty())PublishScanPhase(2,L"Device details complete (no online devices)",1,1,first,last);
-    PublishScanPhase(3,L"Checking router response, metadata and hosted pages",0,1,first,last);while(g_routerChecking.load()){while(PauseGate()){}Sleep(25);}bool expectedRouter=false;if(g_routerChecking.compare_exchange_strong(expectedRouter,true)){CheckRouter();g_routerChecking=false;PostMessageW(g_main,kRouterFinishedMessage,0,0);}PublishScanPhase(3,L"Router check complete",1,1,first,last);
+    PublishScanPhase(3,L"Checking router response, metadata and hosted pages",0,1002,first,last);while(g_routerChecking.load()){while(PauseGate()){}Sleep(25);}bool expectedRouter=false;if(g_routerChecking.compare_exchange_strong(expectedRouter,true)){CheckRouter(first,last);g_routerChecking=false;PostMessageW(g_main,kRouterFinishedMessage,0,0);}
     return anySuccess.load();
 }
 
@@ -1215,7 +1269,7 @@ std::string ResultsJson() {
 }
 std::string RouterJson() {
     std::lock_guard<std::mutex> lock(g_dataMutex);std::string out="{\"checking\":";out+=(g_routerChecking.load()?"true":"false");out+=",\"status\":\""+JsonEscape(g_routerCheckStatus)+"\",\"gateway\":\""+JsonEscape(g_network.gatewayText)+"\",\"company\":\""+JsonEscape(g_routerVendor)+"\",\"model\":\""+JsonEscape(g_routerModel)+"\",\"responseTime\":\""+JsonEscape(g_routerResponseTime)+"\",\"mac\":\""+JsonEscape(g_routerMac)+"\",\"metadata\":[";
-    for(size_t i=0;i<g_routerMetadata.size();++i){if(i)out+=",";out+="\""+JsonEscape(g_routerMetadata[i])+"\"";}out+="],\"accessChecks\":[";for(size_t i=0;i<g_routerAccessChecks.size();++i){if(i)out+=",";out+="\""+JsonEscape(g_routerAccessChecks[i])+"\"";}out+="],\"pages\":[";
+    for(size_t i=0;i<g_routerMetadata.size();++i){if(i)out+=",";out+="\""+JsonEscape(g_routerMetadata[i])+"\"";}out+="],\"blockedPages\":[";for(size_t i=0;i<g_routerAccessChecks.size();++i){if(i)out+=",";out+="\""+JsonEscape(g_routerAccessChecks[i])+"\"";}out+="],\"trancoVersion\":\""+JsonEscape(g_routerSiteListVersion)+"\",\"siteProgress\":"+std::to_string(g_routerSiteCheckProgress.load())+",\"siteTotal\":"+std::to_string(g_routerSiteCheckTotal.load())+",\"siteTimeouts\":"+std::to_string(g_routerSiteTimeoutCount.load())+",\"siteBlocked\":"+std::to_string(g_routerSiteBlockedCount.load())+",\"siteChecking\":"+(g_routerSiteCheckRunning.load()?"true":"false")+",\"pages\":[";
     for(size_t i=0;i<g_routerPages.size();++i){if(i)out+=",";out+="\""+JsonEscape(g_routerPages[i])+"\"";}out+="]}";return out;
 }
 
@@ -1276,9 +1330,10 @@ void RefreshPrinterTable() {
     if(g_openPrinterPageButton)g_openPrinterPageButton->setEnabled(g_printerTable->rowCount()>0);
 }
 void UpdateScanProgressUi(bool scanning) {
-    std::wstring buttonText=scanning?L"Scanning…":g_originalScanButtonText;{std::lock_guard<std::mutex> lock(g_dataMutex);g_scanButtonUiText=buttonText;}
-    if(g_originalScanButton){g_originalScanButton->setText(Q(buttonText));g_originalScanButton->setEnabled(!scanning);}
-    if(g_globalScanButton){g_globalScanButton->setText(scanning?QStringLiteral("Scanning…"):QStringLiteral("Scan"));g_globalScanButton->setEnabled(!scanning);}
+    std::wstring buttonText=g_cancelRequested.load()?L"Stopping…":(scanning?L"Stop":g_originalScanButtonText);{std::lock_guard<std::mutex> lock(g_dataMutex);g_scanButtonUiText=buttonText;}
+    const bool scanButtonEnabled=!g_cancelRequested.load();
+    if(g_originalScanButton){g_originalScanButton->setText(Q(buttonText));g_originalScanButton->setEnabled(scanButtonEnabled);}
+    if(g_globalScanButton){g_globalScanButton->setText(Q(buttonText));g_globalScanButton->setEnabled(scanButtonEnabled);}
     if(g_clearScanButton)g_clearScanButton->setEnabled(!scanning);
     unsigned progress=g_scanProgress.load(),total=g_scanTotal.load();g_scanUiActive=scanning;g_bottomProgressVisible=(scanning&&g_scanProgressBar);g_bottomProgressValue=scanning?std::min(progress,total):0;g_bottomProgressMaximum=scanning?total:0;
     std::wstring message;{std::lock_guard<std::mutex> lock(g_dataMutex);message=g_scanMessage;}
@@ -1808,16 +1863,18 @@ void FitMapViewToContents() {
 }
 void RequestMapFit() {g_mapUserNavigated=false;RefreshMap();QTimer::singleShot(0,g_mapView,[](){FitMapViewToContents();});}
 void RefreshRouterPage() {
-    if(!g_routerInfo)return;std::wstring gateway,vendor,model,response,mac;std::vector<std::wstring> pages,metadata,accessChecks;
-    {std::lock_guard<std::mutex> lock(g_dataMutex);gateway=g_network.gatewayText;vendor=g_routerVendor;model=g_routerModel;response=g_routerResponseTime;mac=g_routerMac;pages=g_routerPages;metadata=g_routerMetadata;accessChecks=g_routerAccessChecks;}
+    if(!g_routerInfo)return;std::wstring gateway,vendor,model,response,mac,ranking;std::vector<std::wstring> pages,metadata,accessChecks;
+    {std::lock_guard<std::mutex> lock(g_dataMutex);gateway=g_network.gatewayText;vendor=g_routerVendor;model=g_routerModel;response=g_routerResponseTime;mac=g_routerMac;pages=g_routerPages;metadata=g_routerMetadata;accessChecks=g_routerAccessChecks;ranking=g_routerSiteListVersion;}
     QString html=QStringLiteral("<h3>Router details</h3><b>Gateway:</b> %1<br/>").arg(Html(Q(gateway)));
     if(!vendor.empty())html+=QStringLiteral("<b>Company:</b> %1<br/>").arg(Html(Q(vendor)));if(!model.empty())html+=QStringLiteral("<b>Model:</b> %1<br/>").arg(Html(Q(model)));if(!response.empty())html+=QStringLiteral("<b>Response time:</b> %1<br/>").arg(Html(Q(response)));
     if(!mac.empty())html+=QStringLiteral("<b>MAC:</b> %1<br/>").arg(Html(Q(mac)));
     if(!metadata.empty()){html+=QStringLiteral("<br/><b>Additional metadata</b><br/>");for(const auto& item:metadata)html+=Html(Q(item))+QStringLiteral("<br/>");}
-    html+=QStringLiteral("<br/><b>Blocked pages and network restrictions</b><br/>");
-    if(accessChecks.empty())html+=QStringLiteral("No access checks have been recorded yet.<br/>");
-    else{html+=QStringLiteral("<ul>");for(const auto& item:accessChecks){QString text=Html(Q(item)),color=QStringLiteral("#52606d");if(item.rfind(L"[Blocked]",0)==0)color=QStringLiteral("#b42318");else if(item.rfind(L"[Portal suspected]",0)==0||item.rfind(L"[Possible",0)==0)color=QStringLiteral("#9a6700");else if(item.rfind(L"[Clear]",0)==0)color=QStringLiteral("#1a7f37");html+=QStringLiteral("<li><span style=\"color:%1\">%2</span></li>").arg(color,text);}html+=QStringLiteral("</ul>");}
-    html+=QStringLiteral("<small>Connectivity checks make plain HTTP requests to Microsoft, Google, and Apple test pages. A timeout alone cannot confirm filtering.</small><br/>");
+    html+=QStringLiteral("<br/><b>Blocked pages</b><br/>");
+    const QString search=g_routerBlockedSearch?g_routerBlockedSearch->text().trimmed():QString();int matches=0;
+    for(const auto& item:accessChecks){QString text=Q(item);if(!search.isEmpty()&&!text.contains(search,Qt::CaseInsensitive))continue;++matches;}
+    if(matches==0){if(!search.isEmpty()&&!accessChecks.empty())html+=QStringLiteral("No blocked pages match this search.<br/>");else if(g_routerSiteCheckRunning.load())html+=QStringLiteral("Checking ranked websites for network restrictions…<br/>");else if(ranking==L"Unavailable")html+=QStringLiteral("The latest Tranco ranking could not be downloaded, so ranked sites were not checked.<br/>");else html+=QStringLiteral("No blocked pages detected.<br/>");}
+    else{html+=QStringLiteral("<ul>");for(const auto& item:accessChecks){QString text=Html(Q(item));if(!search.isEmpty()&&!Q(item).contains(search,Qt::CaseInsensitive))continue;html+=QStringLiteral("<li><span style=\"color:#9a6700\">%1</span></li>").arg(text);}html+=QStringLiteral("</ul>");}
+    if(!ranking.empty()&&ranking!=L"Not checked")html+=QStringLiteral("<small>Ranking source: Tranco %1. Only likely network restriction responses are listed.</small><br/>").arg(Html(Q(ranking)));
     html+=QStringLiteral("<br/><b>Hosted pages</b><br/>");
     if(pages.empty())html+=QStringLiteral("No page responses found on the checked ports.");
     for(const auto& page:pages){QString redirect=PageRedirectUrl(page),url=redirect.isEmpty()?PageUrl(page):redirect,status=PageStatus(page),route=HostedPageDisplayRoute(page);HostedPageMetadata pageMetadata;if(PageCode(page)==200)pageMetadata=HostedPageMetadataFor(url);QString icon=PageCode(page)==200?ImageDataUrl(pageMetadata.icon.isNull()?DefaultPageIcon():pageMetadata.icon):QString(),preview=ImageDataUrl(pageMetadata.preview);
@@ -1889,7 +1946,7 @@ IppDetails QueryIppPrinter(const std::wstring& host,INTERNET_PORT port=631,bool 
 }
 std::wstring ClientRedirectFromHtml(const std::wstring& baseUrl,const std::wstring& markup);
 struct HostedPageResolution { std::wstring status,effectiveUrl,body; };
-HostedPageResolution ResolveHostedPage(const std::wstring& url,DWORD timeoutMs=20000);
+HostedPageResolution ResolveHostedPage(const std::wstring& url,DWORD timeoutMs=20000,size_t bodyLimit=1024*1024);
 void EnableHttpContentDecompression(HINTERNET request) {
     if(!request)return;DWORD flags=WINHTTP_DECOMPRESSION_FLAG_ALL;WinHttpSetOption(request,WINHTTP_OPTION_DECOMPRESSION,&flags,sizeof(flags));
 }
@@ -1944,7 +2001,7 @@ std::wstring SsdpLocation(IN_ADDR gateway) {
     }
     closesocket(socketHandle);return location;
 }
-std::wstring HttpGetBody(const std::wstring& url,DWORD timeoutMs,std::wstring* finalUrlOut,std::wstring* statusOut) {
+std::wstring HttpGetBody(const std::wstring& url,DWORD timeoutMs,std::wstring* finalUrlOut,std::wstring* statusOut,size_t bodyLimit) {
     URL_COMPONENTSW parts{};parts.dwStructSize=sizeof(parts);wchar_t host[256]{},path[2048]{};
     parts.lpszHostName=host;parts.dwHostNameLength=_countof(host);parts.lpszUrlPath=path;parts.dwUrlPathLength=_countof(path);
     if(!WinHttpCrackUrl(url.c_str(),(DWORD)url.size(),0,&parts))return L"";
@@ -1958,7 +2015,7 @@ std::wstring HttpGetBody(const std::wstring& url,DWORD timeoutMs,std::wstring* f
     if(request&&WinHttpSendRequest(request,WINHTTP_NO_ADDITIONAL_HEADERS,0,WINHTTP_NO_REQUEST_DATA,0,0,0)&&WinHttpReceiveResponse(request,nullptr)){
         if(statusOut){wchar_t status[16]{};DWORD bytes=sizeof(status);if(WinHttpQueryHeaders(request,WINHTTP_QUERY_STATUS_CODE,WINHTTP_HEADER_NAME_BY_INDEX,status,&bytes,WINHTTP_NO_HEADER_INDEX))*statusOut=status;}
         if(finalUrlOut){DWORD bytes=0;WinHttpQueryOption(request,WINHTTP_OPTION_URL,nullptr,&bytes);if(GetLastError()==ERROR_INSUFFICIENT_BUFFER&&bytes){std::wstring effective(bytes/sizeof(wchar_t),L'\0');if(WinHttpQueryOption(request,WINHTTP_OPTION_URL,&effective[0],&bytes)){if(!effective.empty()&&effective.back()==L'\0')effective.pop_back();*finalUrlOut=std::move(effective);}}}
-        DWORD available=0;while(WinHttpQueryDataAvailable(request,&available)&&available&&body.size()<1024*1024){DWORD chunk=(DWORD)std::min<size_t>(available,1024*1024-body.size());size_t old=body.size();body.resize(old+chunk);DWORD read=0;if(!WinHttpReadData(request,&body[old],chunk,&read)){body.resize(old);break;}body.resize(old+read);}
+        DWORD available=0;bodyLimit=std::max<size_t>(1,std::min<size_t>(bodyLimit,1024*1024));while(WinHttpQueryDataAvailable(request,&available)&&available&&body.size()<bodyLimit){DWORD chunk=(DWORD)std::min<size_t>(available,bodyLimit-body.size());size_t old=body.size();body.resize(old+chunk);DWORD read=0;if(!WinHttpReadData(request,&body[old],chunk,&read)){body.resize(old);break;}body.resize(old+read);}
     }
     if(request)WinHttpCloseHandle(request);if(connection)WinHttpCloseHandle(connection);WinHttpCloseHandle(session);
     if(body.empty())return L"";std::wstring result=Utf8ToWide(body);if(result.empty()){int count=MultiByteToWideChar(CP_ACP,0,body.data(),(int)body.size(),nullptr,0);result.resize(count);if(count)MultiByteToWideChar(CP_ACP,0,body.data(),(int)body.size(),&result[0],count);}return result;
@@ -2017,43 +2074,61 @@ std::wstring ClientRedirectFromHtml(const std::wstring& baseUrl,const std::wstri
     QUrl resolved;if(hashRedirect){resolved=base;QString fragment=target;if(fragment.startsWith(QLatin1Char('#')))fragment.remove(0,1);if(appendHash)fragment=resolved.fragment()+fragment;resolved.setFragment(fragment);}else resolved=documentBase.resolved(QUrl(target));if(!resolved.isValid()||(resolved.scheme().compare(QStringLiteral("http"),Qt::CaseInsensitive)!=0&&resolved.scheme().compare(QStringLiteral("https"),Qt::CaseInsensitive)!=0)||resolved.host().isEmpty())return L"";
     if(resolved.toString(QUrl::FullyEncoded)==base.toString(QUrl::FullyEncoded))return L"";return resolved.toString(QUrl::FullyEncoded).toStdWString();
 }
-HostedPageResolution ResolveHostedPage(const std::wstring& url,DWORD timeoutMs) {
+HostedPageResolution ResolveHostedPage(const std::wstring& url,DWORD timeoutMs,size_t bodyLimit) {
     HostedPageResolution result;std::wstring current=url;std::set<std::wstring> visited;
     for(int hop=0;hop<6;++hop){QUrl parsed(Q(current));if(!parsed.isValid()||parsed.host().isEmpty()||(parsed.scheme()!=QStringLiteral("http")&&parsed.scheme()!=QStringLiteral("https")))return result;
         QString keyText=CanonicalUrlKey(Q(current));if(keyText.isEmpty())return result;std::wstring key=keyText.toStdWString();if(!visited.insert(key).second)return result;
-        std::wstring serverUrl,status;std::wstring body=HttpGetBody(current,timeoutMs,&serverUrl,&status);result.status=status;result.effectiveUrl=serverUrl.empty()?current:serverUrl;result.body=body;
+        std::wstring serverUrl,status;std::wstring body=HttpGetBody(current,timeoutMs,&serverUrl,&status,bodyLimit);result.status=status;result.effectiveUrl=serverUrl.empty()?current:serverUrl;result.body=body;
         if(status.empty())return result;std::wstring clientTarget=ClientRedirectFromHtml(result.effectiveUrl,body);if(clientTarget.empty())return result;
         QUrl effective(Q(result.effectiveUrl)),next(Q(clientTarget));if(effective.scheme()==next.scheme()&&effective.host().compare(next.host(),Qt::CaseInsensitive)==0&&effective.port(-1)==next.port(-1)&&effective.path()==next.path()&&effective.query()==next.query()&&effective.fragment()!=next.fragment()){result.effectiveUrl=clientTarget;return result;}
         QString nextKeyText=CanonicalUrlKey(Q(clientTarget));if(nextKeyText.isEmpty()||visited.count(nextKeyText.toStdWString()))return result;current=clientTarget;
     }
     return result;
 }
-struct ConnectivityProbeSpec { const wchar_t* name;const wchar_t* url;int expectedStatus;const wchar_t* expectedBody; };
-struct ConnectivityProbeResult { std::wstring status,effectiveUrl,body; };
-ConnectivityProbeResult RunConnectivityProbe(const ConnectivityProbeSpec& probe) {
-    HostedPageResolution page=ResolveHostedPage(probe.url,10000);return {page.status,page.effectiveUrl,page.body};
-}
 std::wstring LowercaseWide(std::wstring text) {std::transform(text.begin(),text.end(),text.begin(),towlower);return text;}
 std::wstring RestrictionMarker(const std::wstring& body) {
-    const std::wstring lower=LowercaseWide(body);const std::array<const wchar_t*,10> markers={L"this site is blocked",L"website is blocked",L"access to this site has been blocked",L"request blocked",L"access denied",L"blocked by your administrator",L"blocked by parental controls",L"web filtering blocked",L"captive portal",L"hotspot login"};
+    const std::wstring lower=LowercaseWide(body);const std::array<const wchar_t*,15> markers={L"this site is blocked",L"website is blocked",L"this webpage is blocked",L"access to this site has been blocked",L"url has been blocked",L"request blocked by",L"blocked by your network",L"blocked by your router",L"blocked by your administrator",L"blocked by parental controls",L"blocked by web filter",L"access denied by your network",L"internet access is restricted",L"captive portal",L"hotspot login"};
     for(const auto* marker:markers)if(lower.find(marker)!=std::wstring::npos)return marker;return L"";
 }
-std::wstring ConnectivityProbeFinding(const ConnectivityProbeSpec& probe,const ConnectivityProbeResult& result) {
-    const int code=_wtoi(result.status.c_str());const std::wstring url=probe.url;
-    if(result.status.empty())return L"[Uncertain] "+std::wstring(probe.name)+L" did not respond within 10 seconds. DNS, connectivity, or outbound filtering may be responsible.";
-    if(code==401||code==403||code==407||code==451||code==511)return L"[Blocked] "+std::wstring(probe.name)+L" at "+url+L" returned HTTP "+result.status+L".";
-    const std::wstring marker=RestrictionMarker(result.body);if(!marker.empty())return L"[Blocked] "+std::wstring(probe.name)+L" at "+url+L" returned a restriction page ("+marker+L").";
-    const QUrl expected(Q(url)),actual(Q(result.effectiveUrl.empty()?url:result.effectiveUrl));
-    if(!actual.host().isEmpty()&&actual.host().compare(expected.host(),Qt::CaseInsensitive)!=0)return L"[Portal suspected] "+std::wstring(probe.name)+L" was redirected to "+actual.toString(QUrl::FullyEncoded).toStdWString()+L" instead of its expected test page.";
-    const bool expectedBody=!probe.expectedBody||!probe.expectedBody[0]||LowercaseWide(result.body).find(LowercaseWide(probe.expectedBody))!=std::wstring::npos;
-    if(code==probe.expectedStatus&&expectedBody)return L"[Clear] "+std::wstring(probe.name)+L" returned the expected response. No interception was detected for this request.";
-    if(code==200||code==204||code==301||code==302||code==303||code==307||code==308)return L"[Possible interception] "+std::wstring(probe.name)+L" at "+url+L" returned an unexpected HTTP "+result.status+L" response. A portal or content filter may have altered the request.";
-    return L"[Possible restriction] "+std::wstring(probe.name)+L" at "+url+L" returned HTTP "+result.status+L" instead of the expected response.";
+struct CommonSiteProbeResult { std::wstring domain,status,effectiveUrl,body; };
+struct CommonSiteList { std::vector<std::wstring> domains;std::wstring version,note; };
+std::vector<std::wstring> ParseTrancoCsv(const QByteArray& csv) {
+    std::vector<std::wstring> domains;domains.reserve(1000);std::set<std::wstring> unique;std::istringstream input(csv.toStdString());std::string line;
+    while(std::getline(input,line)&&domains.size()<1000){if(!line.empty()&&line.back()=='\r')line.pop_back();size_t comma=line.find(',');if(comma==std::string::npos)continue;std::string rankText=line.substr(0,comma);char* end=nullptr;long rank=strtol(rankText.c_str(),&end,10);if(!end||*end||rank!=(long)domains.size()+1)continue;std::string domain=line.substr(comma+1);std::transform(domain.begin(),domain.end(),domain.begin(),[](unsigned char ch){return (char)tolower(ch);});if(domain.empty()||domain.size()>253||domain.front()=='.'||domain.back()=='.'||domain.find("..")!=std::string::npos)continue;bool valid=true;for(unsigned char ch:domain)if(!((ch>='a'&&ch<='z')||(ch>='0'&&ch<='9')||ch=='.'||ch=='-')){valid=false;break;}if(!valid||domain.find('.')==std::string::npos||!unique.insert(Utf8ToWide(domain)).second)continue;domains.push_back(Utf8ToWide(domain));}
+    return domains;
+}
+CommonSiteList LoadLatestTrancoSites() {
+    CommonSiteList result;std::wstring idFinal,idStatus,id=Trim(HttpGetBody(L"https://tranco-list.eu/top-1m-id",15000,&idFinal,&idStatus,128));
+    bool validId=idStatus==L"200"&&id.size()>=4&&id.size()<=12;for(wchar_t ch:id)if(!iswalnum(ch)){validId=false;break;}
+    if(validId){const std::wstring url=L"https://tranco-list.eu/download/"+id+L"/1000";std::wstring csvFinal,csvStatus;std::wstring csv=HttpGetBody(url,15000,&csvFinal,&csvStatus,128*1024);if(csvStatus==L"200"){result.domains=ParseTrancoCsv(Q(csv).toUtf8());if(result.domains.size()==1000){result.version=id;result.note=L"Latest Tranco ranking";return result;}}}
+    result.domains.clear();result.version=L"Unavailable";result.note=L"Could not fetch the latest Tranco top-1,000 ranking. No site list was saved or cached.";return result;
+}
+CommonSiteProbeResult ProbeCommonSite(const std::wstring& domain) {
+    CommonSiteProbeResult result;result.domain=domain;const std::wstring initial=L"http://"+domain+L"/";std::wstring effective,status;result.body=HttpGetBody(initial,10000,&effective,&status,32768);result.effectiveUrl=effective.empty()?initial:effective;result.status=status;
+    if(!status.empty()){std::wstring clientTarget=ClientRedirectFromHtml(result.effectiveUrl,result.body);if(!clientTarget.empty()){QUrl current(Q(result.effectiveUrl)),next(Q(clientTarget));if(current.scheme()==next.scheme()&&current.host().compare(next.host(),Qt::CaseInsensitive)==0&&current.port(-1)==next.port(-1)&&current.path()==next.path()&&current.query()==next.query()&&current.fragment()!=next.fragment())result.effectiveUrl=clientTarget;else{std::wstring redirectedUrl,redirectedStatus,redirectedBody=HttpGetBody(clientTarget,10000,&redirectedUrl,&redirectedStatus,32768);if(!redirectedStatus.empty()){result.status=redirectedStatus;result.effectiveUrl=redirectedUrl.empty()?clientTarget:redirectedUrl;result.body=std::move(redirectedBody);}}}}
+    return result;
+}
+bool IsPrivateOrLocalHost(const QString& host) {
+    if(host.isEmpty())return false;QString lower=host.toLower();if(lower==QStringLiteral("localhost")||lower.endsWith(QStringLiteral(".local"))||lower.endsWith(QStringLiteral(".lan"))||lower.endsWith(QStringLiteral(".home.arpa")))return true;IN_ADDR address{};std::wstring wide=lower.toStdWString();if(InetPtonW(AF_INET,wide.c_str(),&address)!=1)return false;uint32_t value=ntohl(address.s_addr);unsigned a=(value>>24)&255,b=(value>>16)&255;return a==10||a==127||(a==169&&b==254)||(a==172&&b>=16&&b<=31)||(a==192&&b==168);
+}
+std::vector<std::wstring> ClassifyCommonSiteBlocks(const std::vector<CommonSiteProbeResult>& results) {
+    std::vector<std::wstring> blocked;std::set<std::wstring> recorded;
+    auto addBlocked=[&](size_t index,const std::wstring& reason){const auto& item=results[index];if(!recorded.insert(item.domain).second)return;std::wstring line=L"http://"+item.domain+L"/";if(!item.effectiveUrl.empty()&&item.effectiveUrl!=line)line+=L" → "+item.effectiveUrl;if(!item.status.empty())line+=L" (HTTP "+item.status+L")";line+=L" — "+reason;blocked.push_back(std::move(line));};
+    std::map<std::wstring,std::vector<size_t>> destinations;std::map<std::string,std::vector<size_t>> bodyGroups;
+    for(size_t i=0;i<results.size();++i){const auto& item=results[i];if(item.status.empty())continue;const int code=_wtoi(item.status.c_str());QUrl expected(QStringLiteral("http://")+Q(item.domain)+QStringLiteral("/")),actual(Q(item.effectiveUrl));QString actualHost=actual.host().toLower();bool sameSite=actualHost==Q(item.domain)||actualHost.endsWith(QStringLiteral(".")+Q(item.domain),Qt::CaseInsensitive)||Q(item.domain).endsWith(QStringLiteral(".")+actualHost,Qt::CaseInsensitive);QString gateway=Q(g_network.gatewayText);bool localIntercept=IsPrivateOrLocalHost(actualHost)||(!gateway.isEmpty()&&actualHost==gateway);
+        std::wstring marker=RestrictionMarker(item.body);if(!marker.empty())addBlocked(i,L"restriction page marker detected ("+marker+L")");else if(code==407||code==511)addBlocked(i,L"network authentication or access restriction response");else if(localIntercept&&!sameSite)addBlocked(i,L"request was redirected to a local network page");
+        if(!actualHost.isEmpty()&&!sameSite){QString key=actualHost+actual.path().toLower();destinations[key.toStdWString()].push_back(i);}
+        if(item.body.size()>=128&&(code==403||code==407||code==451||code==511||!marker.empty())){QString normalized=Q(item.body).toLower().simplified().left(24000);QByteArray digest=QCryptographicHash::hash(normalized.toUtf8(),QCryptographicHash::Sha256).toHex();bodyGroups[digest.toStdString()].push_back(i);}
+        (void)expected;
+    }
+    for(const auto& group:destinations){const auto& members=group.second;if(members.size()<3)continue;QUrl destination(Q(results[members.front()].effectiveUrl));if(IsPrivateOrLocalHost(destination.host()))for(size_t index:members)addBlocked(index,L"multiple sites reached the same local portal page");}
+    for(const auto& group:bodyGroups){const auto& members=group.second;if(members.size()<3)continue;for(size_t index:members)addBlocked(index,L"the same restriction response was returned for multiple websites");}
+    return blocked;
 }
 std::wstring RouterPageRestrictionFinding(const std::wstring& url,const std::wstring& status,const std::wstring& effectiveUrl,const std::wstring& body) {
-    const int code=_wtoi(status.c_str());if(code==401||code==403||code==407||code==451||code==511)return L"[Blocked] Router page "+url+L" returned HTTP "+status+L".";
-    const std::wstring marker=RestrictionMarker(body);if(!marker.empty())return L"[Blocked] Router page "+url+L" returned a restriction page ("+marker+L").";
-    if(!effectiveUrl.empty()){const QUrl original(Q(url)),effective(Q(effectiveUrl));if(!original.host().isEmpty()&&!effective.host().isEmpty()&&original.host().compare(effective.host(),Qt::CaseInsensitive)!=0)return L"[Portal suspected] Router page "+url+L" was redirected to "+effective.toString(QUrl::FullyEncoded).toStdWString()+L".";}
+    const int code=_wtoi(status.c_str());if(code==403||code==407||code==451||code==511)return L"Router page "+url+L" returned HTTP "+status+L".";
+    const std::wstring marker=RestrictionMarker(body);if(!marker.empty())return L"Router page "+url+L" returned a restriction page ("+marker+L").";
+    if(!effectiveUrl.empty()){const QUrl original(Q(url)),effective(Q(effectiveUrl));if(!original.host().isEmpty()&&!effective.host().isEmpty()&&original.host().compare(effective.host(),Qt::CaseInsensitive)!=0&&IsPrivateOrLocalHost(effective.host()))return L"Router page "+url+L" was redirected to local restriction page "+effective.toString(QUrl::FullyEncoded).toStdWString()+L".";}
     return L"";
 }
 std::vector<unsigned char> FetchRedirectedResource(const std::wstring& url,std::wstring* finalUrlOut=nullptr) {
@@ -2290,21 +2365,52 @@ std::wstring RouterRoundTrip(IN_ADDR address) {
     }
     IcmpCloseHandle(handle);if(best==INFINITE)return L"Timeout";return best==0?L"<1 ms":std::to_wstring(best)+L" ms";
 }
-void CheckRouter() {
-    if(!g_network.gateway.s_addr){std::lock_guard<std::mutex> lock(g_dataMutex);g_routerCheckStatus=L"No gateway was detected.";g_routerResponseTime=L"Unavailable";return;}
+std::vector<std::wstring> RunCommonSiteScan(uint32_t first,uint32_t last) {
+    g_routerSiteCheckRunning=true;g_routerSiteCheckProgress=0;g_routerSiteCheckTotal=0;g_routerSiteTimeoutCount=0;g_routerSiteBlockedCount=0;
+    {std::lock_guard<std::mutex> lock(g_dataMutex);g_routerSiteListVersion=L"Fetching latest ranking";g_routerAccessChecks.clear();}
+    const unsigned pendingTotal=1002;if(g_scanning.load())PublishScanPhase(3,L"Fetching the latest Tranco top-1,000 ranking",0,pendingTotal,first,last);
+    CommonSiteList list=LoadLatestTrancoSites();
+    if(list.domains.empty()){
+        {std::lock_guard<std::mutex> lock(g_dataMutex);g_routerSiteListVersion=L"Unavailable";}
+        if(g_scanning.load())PublishScanPhase(3,L"Latest Tranco ranking unavailable; checking router details",0,2,first,last);
+        return {};
+    }
+    const unsigned total=(unsigned)list.domains.size();g_routerSiteCheckTotal=total;g_routerSiteCheckProgress=0;
+    {std::lock_guard<std::mutex> lock(g_dataMutex);g_routerSiteListVersion=list.version;}
+    if(g_scanning.load())PublishScanPhase(3,L"Checking ranked websites for network restrictions",1,total+2,first,last);
+    std::vector<CommonSiteProbeResult> results(list.domains.size());std::atomic<size_t> next{0};std::atomic<unsigned> completed{0},timeouts{0};
+    const unsigned workerCount=(unsigned)std::min<size_t>(16,list.domains.size());std::vector<std::thread> workers;workers.reserve(workerCount);std::atomic<unsigned> lastPercent{0};
+    for(unsigned worker=0;worker<workerCount;++worker)workers.emplace_back([&](){for(;;){size_t index=next.fetch_add(1);if(index>=list.domains.size())break;while(PauseGate()){}try{results[index]=ProbeCommonSite(list.domains[index]);if(results[index].status.empty())++timeouts;}catch(...){results[index].domain=list.domains[index];++timeouts;}
+        unsigned done=++completed;g_routerSiteCheckProgress=done;if(g_scanning.load()){unsigned percent=(unsigned)(((uint64_t)done*100u)/total),previous=lastPercent.load();if(percent!=previous&&lastPercent.compare_exchange_strong(previous,percent))PublishScanPhase(3,L"Checking ranked websites for network restrictions",1+done,total+2,first,last);}
+    }});
+    for(auto& worker:workers)worker.join();
+    g_routerSiteTimeoutCount=timeouts.load();std::vector<std::wstring> blocked=ClassifyCommonSiteBlocks(results);g_routerSiteBlockedCount=(unsigned)blocked.size();
+    {std::lock_guard<std::mutex> lock(g_dataMutex);g_routerAccessChecks=blocked;}
+    if(g_scanning.load())PublishScanPhase(3,L"Ranked website checks complete; checking router details",1+total,total+2,first,last);
+    return blocked;
+}
+void FinishRouterSiteChecks(uint32_t first,uint32_t last) {
+    const unsigned sites=g_routerSiteCheckTotal.load();const unsigned total=sites?sites+2:2;const unsigned complete=total;
+    g_routerSiteCheckRunning=false;
+    if(g_scanning.load())PublishScanPhase(3,L"Router and blocked-page checks complete",complete,total,first,last);
+}
+void CheckRouter(uint32_t first,uint32_t last) {
+    std::vector<std::wstring> accessChecks=RunCommonSiteScan(first,last);
+    if(!g_network.gateway.s_addr){
+        {std::lock_guard<std::mutex> lock(g_dataMutex);g_routerCheckStatus=L"No gateway was detected. "+std::to_wstring(accessChecks.size())+L" likely blocked pages found in the Tranco ranking.";g_routerResponseTime=L"Unavailable";g_routerPages.clear();g_routerMetadata.clear();g_routerVendor=L"Unknown vendor";g_routerModel.clear();g_routerMac.clear();g_routerAccessChecks=std::move(accessChecks);}
+        FinishRouterSiteChecks(first,last);return;
+    }
     std::wstring responseTime=RouterRoundTrip(g_network.gateway),macText;
     ULONG mac[2]{};ULONG macLength=sizeof(mac);std::wstring vendor=L"Unknown vendor";
     if(SendARP(g_network.gateway.S_un.S_addr,0,mac,&macLength)==NO_ERROR&&macLength>=6){
         unsigned char* bytes=reinterpret_cast<unsigned char*>(mac);vendor=LookupVendor(bytes,macLength);if(vendor.empty())vendor=L"Unknown vendor";
         wchar_t formatted[18]{};swprintf_s(formatted,L"%02X:%02X:%02X:%02X:%02X:%02X",bytes[0],bytes[1],bytes[2],bytes[3],bytes[4],bytes[5]);macText=formatted;
     }
-    std::vector<std::wstring> pages,metadata,accessChecks;std::vector<unsigned short> routerServicePorts;std::wstring gateway=g_network.gatewayText,routerModel;{std::lock_guard<std::mutex> lock(g_dataMutex);for(const auto& device:g_devices)if(device.ip==gateway){routerServicePorts=device.ports;break;}}
+    std::vector<std::wstring> pages,metadata;std::vector<unsigned short> routerServicePorts;std::wstring gateway=g_network.gatewayText,routerModel;{std::lock_guard<std::mutex> lock(g_dataMutex);for(const auto& device:g_devices)if(device.ip==gateway){routerServicePorts=device.ports;break;}}
     if(!g_routerMetadataScan.load()){
-        std::lock_guard<std::mutex> lock(g_dataMutex);g_routerVendor=vendor;g_routerModel.clear();g_routerPages.clear();g_routerAccessChecks.clear();g_routerResponseTime=responseTime;g_routerMac=macText;g_routerMetadata.clear();g_routerCheckStatus=L"Gateway response measured. Router metadata scanning is disabled in Settings.";return;
+        {std::lock_guard<std::mutex> lock(g_dataMutex);g_routerVendor=vendor;g_routerModel.clear();g_routerPages.clear();g_routerAccessChecks=std::move(accessChecks);g_routerResponseTime=responseTime;g_routerMac=macText;g_routerMetadata.clear();g_routerCheckStatus=L"Gateway response measured. Router metadata scanning is disabled in Settings. "+std::to_wstring(g_routerAccessChecks.size())+L" likely blocked pages found.";}
+        FinishRouterSiteChecks(first,last);return;
     }
-    const std::array<ConnectivityProbeSpec,3> accessProbes={{{L"Microsoft NCSI",L"http://www.msftconnecttest.com/connecttest.txt",200,L"Microsoft Connect Test"},{L"Google connectivity check",L"http://connectivitycheck.gstatic.com/generate_204",204,L""},{L"Apple hotspot check",L"http://captive.apple.com/hotspot-detect.html",200,L"Success"}}};
-    std::array<std::future<ConnectivityProbeResult>,3> accessProbeChecks;
-    for(size_t i=0;i<accessProbes.size();++i){auto probe=accessProbes[i];accessProbeChecks[i]=std::async(std::launch::async,[probe](){return RunConnectivityProbe(probe);});}
     std::wstring descriptionUrl=SsdpLocation(g_network.gateway);
     if(!descriptionUrl.empty()){
         std::wstring xml=HttpGetBody(descriptionUrl);
@@ -2347,25 +2453,27 @@ void CheckRouter() {
         for(const auto& candidate:responding)if(!candidate.secure)for(const auto* path:paths){if(candidate.rootCode==200&&wcscmp(path,L"/index.html")==0)continue;std::wstring route=path;pageUrls.push_back(L"http://"+gateway+L":"+std::to_wstring(candidate.port)+route);pageChecks.push_back(std::async(std::launch::async,[gateway,candidate,route](){RouterWebResult result;HostedPageResolution page=ResolveHostedPage(DevicePageUrl(gateway,candidate.port,route,false),20000);result.status=page.status;result.finalUrl=page.effectiveUrl;result.body=page.body;return result;}));}
         for(size_t i=0;i<pageChecks.size();++i){try{RouterWebResult result=pageChecks[i].get();std::wstring effective=result.finalUrl.empty()?pageUrls[i]:result.finalUrl;if(!result.status.empty()&&_wtoi(result.status.c_str())!=404&&!HostedPageConflictsWithService(routerServicePorts,effective))pages.push_back(HttpPageRecord(pageUrls[i],result.status,effective));else if(result.status.empty()&&!HostedPageConflictsWithService(routerServicePorts,pageUrls[i]))pages.push_back(pageUrls[i]+L" (timeout)");std::wstring accessFinding=RouterPageRestrictionFinding(pageUrls[i],result.status,effective,result.body);if(!accessFinding.empty()&&std::find(accessChecks.begin(),accessChecks.end(),accessFinding)==accessChecks.end())accessChecks.push_back(std::move(accessFinding));}catch(...){}}
     }
-    for(size_t i=0;i<accessProbes.size();++i){try{accessChecks.push_back(ConnectivityProbeFinding(accessProbes[i],accessProbeChecks[i].get()));}catch(...){accessChecks.push_back(L"[Uncertain] "+std::wstring(accessProbes[i].name)+L" could not be checked.");}}
     NormalizePageRecords(pages);
-    unsigned possibleCount=0,uncertainCount=0;for(const auto& check:accessChecks){if(check.rfind(L"[Blocked]",0)==0||check.rfind(L"[Portal suspected]",0)==0||check.rfind(L"[Possible",0)==0)++possibleCount;else if(check.rfind(L"[Uncertain]",0)==0)++uncertainCount;}
-    std::lock_guard<std::mutex> lock(g_dataMutex);g_routerVendor=vendor;g_routerModel=routerModel;g_routerPages=std::move(pages);g_routerAccessChecks=std::move(accessChecks);g_routerResponseTime=responseTime;g_routerMac=macText;g_routerMetadata=std::move(metadata);
-    for(auto& device:g_devices)if(device.ip==gateway){if(device.vendor.empty()||device.vendor==L"Unknown vendor")device.vendor=vendor;device.mac=macText.empty()?device.mac:macText;break;}
-    g_routerCheckStatus=L"Check complete. Response time: "+responseTime+L"; "+std::to_wstring(g_routerPages.size())+L" router pages checked; "+std::to_wstring(possibleCount)+L" possible restrictions and "+std::to_wstring(uncertainCount)+L" inconclusive connectivity checks.";
+    {
+        std::lock_guard<std::mutex> lock(g_dataMutex);g_routerVendor=vendor;g_routerModel=routerModel;g_routerPages=std::move(pages);g_routerAccessChecks=std::move(accessChecks);g_routerResponseTime=responseTime;g_routerMac=macText;g_routerMetadata=std::move(metadata);
+        for(auto& device:g_devices)if(device.ip==gateway){if(device.vendor.empty()||device.vendor==L"Unknown vendor")device.vendor=vendor;device.mac=macText.empty()?device.mac:macText;break;}
+        g_routerCheckStatus=L"Check complete. Response time: "+responseTime+L"; "+std::to_wstring(g_routerPages.size())+L" router pages checked; "+std::to_wstring(g_routerAccessChecks.size())+L" likely blocked pages found in Tranco "+g_routerSiteListVersion+L".";
+    }
+    FinishRouterSiteChecks(first,last);
 }
 void StartRouterCheck() {
     if(g_scanning.load())return;
     bool expected=false;if(!g_routerChecking.compare_exchange_strong(expected,true))return;
-    {std::lock_guard<std::mutex> lock(g_dataMutex);g_routerCheckStatus=L"Checking gateway metadata and hosted pages…";}
+    {std::lock_guard<std::mutex> lock(g_dataMutex);g_routerCheckStatus=L"Checking gateway metadata and hosted pages…";g_routerAccessChecks.clear();}
     if(g_routerStatusLabel)g_routerStatusLabel->setText(Q(L"Checking gateway metadata and hosted pages…"));
+    RefreshRouterPage();
     if(g_routerButton)g_routerButton->setEnabled(false);
     try {std::thread([](){CheckRouter();g_routerChecking=false;PostMessageW(g_main,kRouterFinishedMessage,0,0);}).detach();}
     catch(...){g_routerChecking=false;{std::lock_guard<std::mutex> lock(g_dataMutex);g_routerCheckStatus=L"Could not start the router check.";}if(g_routerButton)g_routerButton->setEnabled(true);if(g_routerStatusLabel)g_routerStatusLabel->setText(Q(g_routerCheckStatus));}
 }
 
 void BeginScan(const std::wstring& range);
-void CheckRouter();
+void CheckRouter(uint32_t first,uint32_t last);
 void StartRouterCheck();
 void RefreshMap();
 LRESULT CALLBACK MainWindowProc(HWND,UINT,WPARAM,LPARAM);
@@ -2464,7 +2572,7 @@ void SaveScan() {
     QJsonArray devices,pages;QJsonObject router;std::map<std::string,QByteArray> assets;
     auto addImage=[&](const QImage& image)->QString{if(image.isNull())return QString();QByteArray bytes;QBuffer buffer(&bytes);if(!buffer.open(QIODevice::WriteOnly)||!image.save(&buffer,"PNG"))return QString();QByteArray digest=QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex();QString name=QStringLiteral("assets/")+QString::fromLatin1(digest)+QStringLiteral(".png");assets[name.toStdString()]=std::move(bytes);return name;};
     {std::lock_guard<std::mutex> lock(g_dataMutex);for(const auto& device:g_devices){QJsonObject item;item.insert(QStringLiteral("ip"),Q(device.ip));item.insert(QStringLiteral("name"),Q(device.name));item.insert(QStringLiteral("type"),Q(device.type));item.insert(QStringLiteral("os"),Q(device.os));item.insert(QStringLiteral("mac"),Q(device.mac));item.insert(QStringLiteral("vendor"),Q(device.vendor));item.insert(QStringLiteral("model"),Q(device.model));item.insert(QStringLiteral("user"),Q(device.user));item.insert(QStringLiteral("printerInfo"),Q(device.printerInfo));item.insert(QStringLiteral("ttl"),(int)device.ttl);item.insert(QStringLiteral("online"),device.online);item.insert(QStringLiteral("observed"),device.observed);QJsonArray ports,pageList,shares,files;for(auto port:device.ports)ports.append((int)port);for(const auto& page:device.pages)pageList.append(Q(page));for(const auto& share:device.shares)shares.append(Q(share));for(const auto& file:device.sharedFiles)files.append(Q(file));item.insert(QStringLiteral("ports"),ports);item.insert(QStringLiteral("pages"),pageList);item.insert(QStringLiteral("shares"),shares);item.insert(QStringLiteral("sharedFiles"),files);devices.append(item);}
-         router.insert(QStringLiteral("vendor"),Q(g_routerVendor));router.insert(QStringLiteral("model"),Q(g_routerModel));router.insert(QStringLiteral("responseTime"),Q(g_routerResponseTime));router.insert(QStringLiteral("mac"),Q(g_routerMac));router.insert(QStringLiteral("status"),Q(g_routerCheckStatus));QJsonArray routerPages,routerDetails,routerAccessChecks;for(const auto& page:g_routerPages)routerPages.append(Q(page));for(const auto& detail:g_routerMetadata)routerDetails.append(Q(detail));for(const auto& check:g_routerAccessChecks)routerAccessChecks.append(Q(check));router.insert(QStringLiteral("pages"),routerPages);router.insert(QStringLiteral("metadata"),routerDetails);router.insert(QStringLiteral("accessChecks"),routerAccessChecks);
+         router.insert(QStringLiteral("vendor"),Q(g_routerVendor));router.insert(QStringLiteral("model"),Q(g_routerModel));router.insert(QStringLiteral("responseTime"),Q(g_routerResponseTime));router.insert(QStringLiteral("mac"),Q(g_routerMac));router.insert(QStringLiteral("status"),Q(g_routerCheckStatus));router.insert(QStringLiteral("trancoVersion"),Q(g_routerSiteListVersion));QJsonArray routerPages,routerDetails,routerBlockedPages;for(const auto& page:g_routerPages)routerPages.append(Q(page));for(const auto& detail:g_routerMetadata)routerDetails.append(Q(detail));for(const auto& check:g_routerAccessChecks)routerBlockedPages.append(Q(check));router.insert(QStringLiteral("pages"),routerPages);router.insert(QStringLiteral("metadata"),routerDetails);router.insert(QStringLiteral("blockedPages"),routerBlockedPages);
         for(const auto& entry:g_hostedPageMetadata){QJsonObject page;page.insert(QStringLiteral("key"),Q(entry.first));page.insert(QStringLiteral("title"),Q(entry.second.title));page.insert(QStringLiteral("icon"),addImage(entry.second.icon));page.insert(QStringLiteral("preview"),addImage(entry.second.preview));pages.append(page);}}
     std::vector<std::pair<QByteArray,QByteArray>> entries;entries.emplace_back(QByteArray("manifest.json"),JsonBytes(manifest));entries.emplace_back(QByteArray("devices.json"),JsonBytes(devices));entries.emplace_back(QByteArray("router.json"),JsonBytes(router));entries.emplace_back(QByteArray("pages.json"),JsonBytes(pages));entries.emplace_back(QByteArray("assets/"),QByteArray());for(auto& asset:assets)entries.emplace_back(QByteArray(asset.first.data(),(int)asset.first.size()),asset.second);
     QByteArray archive=BuildStoredZip(entries);QSaveFile file(path);if(archive.isEmpty()||!file.open(QIODevice::WriteOnly)||file.write(archive)!=archive.size()||!file.commit()){QMessageBox::warning(g_mainWidget,QStringLiteral("Save scan"),QStringLiteral("Could not create the .scan archive."));return;}if(g_statusBar)g_statusBar->showMessage(QStringLiteral("Scan saved as a .scan archive."),3500);
@@ -2472,19 +2580,19 @@ void SaveScan() {
 void LoadScan() {
     if(!g_mainWidget)return;QString path=g_mcpFilePath.empty()?QFileDialog::getOpenFileName(g_mainWidget,QStringLiteral("Load scan"),QString(),QStringLiteral("Advanced IP Scanner scan (*.scan);;Legacy JSON scan (*.json)")):Q(g_mcpFilePath);if(path.isEmpty())return;
     QFile file(path);if(!file.open(QIODevice::ReadOnly)){QMessageBox::warning(g_mainWidget,QStringLiteral("Load scan"),QStringLiteral("Could not open the scan file."));return;}QByteArray bytes=file.readAll();QJsonObject root;std::map<std::wstring,HostedPageMetadata> pageAssets;bool archiveFormat=bytes.startsWith("PK\003\004");
-    if(archiveFormat){std::map<std::string,QByteArray> members;if(!ExtractStoredZip(bytes,members)){QMessageBox::warning(g_mainWidget,QStringLiteral("Load scan"),QStringLiteral("This .scan archive is invalid or uses an unsupported compression method."));return;}auto parseMember=[&](const char* name){auto found=members.find(name);if(found==members.end())return QJsonDocument();QJsonParseError error;return QJsonDocument::fromJson(found->second,&error);};QJsonDocument manifestDoc=parseMember("manifest.json"),devicesDoc=parseMember("devices.json"),routerDoc=parseMember("router.json"),pagesDoc=parseMember("pages.json");if(!manifestDoc.isObject()||!devicesDoc.isArray()||!routerDoc.isObject()){QMessageBox::warning(g_mainWidget,QStringLiteral("Load scan"),QStringLiteral("The .scan archive is missing required JSON files."));return;}QJsonObject manifest=manifestDoc.object(),router=routerDoc.object();root.insert(QStringLiteral("range"),manifest.value(QStringLiteral("range")));root.insert(QStringLiteral("devices"),devicesDoc.array());root.insert(QStringLiteral("routerVendor"),router.value(QStringLiteral("vendor")));root.insert(QStringLiteral("routerModel"),router.value(QStringLiteral("model")));root.insert(QStringLiteral("routerResponseTime"),router.value(QStringLiteral("responseTime")));root.insert(QStringLiteral("routerMac"),router.value(QStringLiteral("mac")));root.insert(QStringLiteral("routerStatus"),router.value(QStringLiteral("status")));root.insert(QStringLiteral("routerPages"),router.value(QStringLiteral("pages")));root.insert(QStringLiteral("routerMetadata"),router.value(QStringLiteral("metadata")));root.insert(QStringLiteral("routerAccessChecks"),router.value(QStringLiteral("accessChecks")));
+    if(archiveFormat){std::map<std::string,QByteArray> members;if(!ExtractStoredZip(bytes,members)){QMessageBox::warning(g_mainWidget,QStringLiteral("Load scan"),QStringLiteral("This .scan archive is invalid or uses an unsupported compression method."));return;}auto parseMember=[&](const char* name){auto found=members.find(name);if(found==members.end())return QJsonDocument();QJsonParseError error;return QJsonDocument::fromJson(found->second,&error);};QJsonDocument manifestDoc=parseMember("manifest.json"),devicesDoc=parseMember("devices.json"),routerDoc=parseMember("router.json"),pagesDoc=parseMember("pages.json");if(!manifestDoc.isObject()||!devicesDoc.isArray()||!routerDoc.isObject()){QMessageBox::warning(g_mainWidget,QStringLiteral("Load scan"),QStringLiteral("The .scan archive is missing required JSON files."));return;}QJsonObject manifest=manifestDoc.object(),router=routerDoc.object();root.insert(QStringLiteral("range"),manifest.value(QStringLiteral("range")));root.insert(QStringLiteral("devices"),devicesDoc.array());root.insert(QStringLiteral("routerVendor"),router.value(QStringLiteral("vendor")));root.insert(QStringLiteral("routerModel"),router.value(QStringLiteral("model")));root.insert(QStringLiteral("routerResponseTime"),router.value(QStringLiteral("responseTime")));root.insert(QStringLiteral("routerMac"),router.value(QStringLiteral("mac")));root.insert(QStringLiteral("routerStatus"),router.value(QStringLiteral("status")));root.insert(QStringLiteral("routerPages"),router.value(QStringLiteral("pages")));root.insert(QStringLiteral("routerMetadata"),router.value(QStringLiteral("metadata")));root.insert(QStringLiteral("routerAccessChecks"),router.value(QStringLiteral("blockedPages")).isArray()?router.value(QStringLiteral("blockedPages")):router.value(QStringLiteral("accessChecks")));root.insert(QStringLiteral("routerTrancoVersion"),router.value(QStringLiteral("trancoVersion")));
         if(pagesDoc.isArray())for(const auto& value:pagesDoc.array()){if(!value.isObject())continue;QJsonObject item=value.toObject();std::wstring key=item.value(QStringLiteral("key")).toString().toStdWString();if(key.empty())continue;HostedPageMetadata metadata;metadata.title=item.value(QStringLiteral("title")).toString().toStdWString();auto readImage=[&](const QString& name){QImage image;if(name.isEmpty())return image;auto found=members.find(name.toStdString());if(found!=members.end())image.loadFromData(found->second,"PNG");return image;};metadata.icon=readImage(item.value(QStringLiteral("icon")).toString());metadata.preview=readImage(item.value(QStringLiteral("preview")).toString());pageAssets[key]=std::move(metadata);}}
     else{QJsonParseError parseError;QJsonDocument document=QJsonDocument::fromJson(bytes,&parseError);if(parseError.error!=QJsonParseError::NoError||!document.isObject()){QMessageBox::warning(g_mainWidget,QStringLiteral("Load scan"),QStringLiteral("This is not a valid scan file."));return;}root=document.object();}
     std::vector<Device> devices;QJsonArray entries=root.value(QStringLiteral("devices")).toArray();if(entries.size()>10000){QMessageBox::warning(g_mainWidget,QStringLiteral("Load scan"),QStringLiteral("The scan file contains too many devices."));return;}
     for(const auto& value:entries){if(!value.isObject())continue;QJsonObject item=value.toObject();Device device;device.ip=item.value(QStringLiteral("ip")).toString().toStdWString();IN_ADDR address{};if(InetPtonW(AF_INET,device.ip.c_str(),&address)!=1)continue;device.name=item.value(QStringLiteral("name")).toString().toStdWString();device.type=item.value(QStringLiteral("type")).toString().toStdWString();device.os=item.value(QStringLiteral("os")).toString().toStdWString();device.mac=item.value(QStringLiteral("mac")).toString().toStdWString();device.vendor=item.value(QStringLiteral("vendor")).toString().toStdWString();device.model=item.value(QStringLiteral("model")).toString().toStdWString();device.user=item.value(QStringLiteral("user")).toString().toStdWString();device.printerInfo=item.value(QStringLiteral("printerInfo")).toString().toStdWString();device.ttl=(unsigned char)std::max(0,std::min(255,item.value(QStringLiteral("ttl")).toInt()));device.online=item.value(QStringLiteral("online")).toBool();device.observed=item.value(QStringLiteral("observed")).toBool(device.online);device.detailsScanned=true;device.portsScanned=true;for(const auto& port:item.value(QStringLiteral("ports")).toArray()){int number=port.toInt();if(number>0&&number<=65535)device.ports.push_back((unsigned short)number);}for(const auto& page:item.value(QStringLiteral("pages")).toArray())device.pages.push_back(page.toString().toStdWString());for(const auto& share:item.value(QStringLiteral("shares")).toArray())device.shares.push_back(share.toString().toStdWString());for(const auto& name:item.value(QStringLiteral("sharedFiles")).toArray())device.sharedFiles.push_back(name.toString().toStdWString());NormalizePageRecords(device.pages);devices.push_back(std::move(device));}
     std::sort(devices.begin(),devices.end(),[](const Device& a,const Device& b){return IPv4Number(a.ip)<IPv4Number(b.ip);});
-    {std::lock_guard<std::mutex> lock(g_dataMutex);g_devices=std::move(devices);g_scanRange=root.value(QStringLiteral("range")).toString().toStdWString();g_routerVendor=root.value(QStringLiteral("routerVendor")).toString(QStringLiteral("Unknown vendor")).toStdWString();g_routerModel=root.value(QStringLiteral("routerModel")).toString(QStringLiteral("Unknown model")).toStdWString();g_routerResponseTime=root.value(QStringLiteral("routerResponseTime")).toString(QStringLiteral("Not measured")).toStdWString();g_routerMac=root.value(QStringLiteral("routerMac")).toString().toStdWString();g_routerCheckStatus=root.value(QStringLiteral("routerStatus")).toString(QStringLiteral("Loaded from scan file.")).toStdWString();g_routerPages.clear();g_routerMetadata.clear();g_routerAccessChecks.clear();for(const auto& page:root.value(QStringLiteral("routerPages")).toArray())g_routerPages.push_back(page.toString().toStdWString());for(const auto& detail:root.value(QStringLiteral("routerMetadata")).toArray())g_routerMetadata.push_back(detail.toString().toStdWString());for(const auto& check:root.value(QStringLiteral("routerAccessChecks")).toArray())g_routerAccessChecks.push_back(check.toString().toStdWString());g_hostedPageMetadata=std::move(pageAssets);}
+    {std::lock_guard<std::mutex> lock(g_dataMutex);g_devices=std::move(devices);g_scanRange=root.value(QStringLiteral("range")).toString().toStdWString();g_routerVendor=root.value(QStringLiteral("routerVendor")).toString(QStringLiteral("Unknown vendor")).toStdWString();g_routerModel=root.value(QStringLiteral("routerModel")).toString(QStringLiteral("Unknown model")).toStdWString();g_routerResponseTime=root.value(QStringLiteral("routerResponseTime")).toString(QStringLiteral("Not measured")).toStdWString();g_routerMac=root.value(QStringLiteral("routerMac")).toString().toStdWString();g_routerCheckStatus=root.value(QStringLiteral("routerStatus")).toString(QStringLiteral("Loaded from scan file.")).toStdWString();g_routerSiteListVersion=root.value(QStringLiteral("routerTrancoVersion")).toString(QStringLiteral("Not checked")).toStdWString();g_routerPages.clear();g_routerMetadata.clear();g_routerAccessChecks.clear();for(const auto& page:root.value(QStringLiteral("routerPages")).toArray())g_routerPages.push_back(page.toString().toStdWString());for(const auto& detail:root.value(QStringLiteral("routerMetadata")).toArray())g_routerMetadata.push_back(detail.toString().toStdWString());for(const auto& check:root.value(QStringLiteral("routerAccessChecks")).toArray())g_routerAccessChecks.push_back(check.toString().toStdWString());g_hostedPageMetadata=std::move(pageAssets);}
     g_mapPositions.clear();g_mapUserNavigated=false;g_showOfflineDevices=false;if(g_showOfflineToggle){QSignalBlocker blocker(g_showOfflineToggle);g_showOfflineToggle->setChecked(false);}if(g_resultsSortProxy)g_resultsSortProxy->invalidateFilter();RefreshTable();RefreshMap();RefreshRouterPage();RefreshPrinterTable();if(g_statusBar)g_statusBar->showMessage(archiveFormat?QStringLiteral("Scan loaded from .scan archive."):QStringLiteral("Legacy JSON scan loaded."),4000);
 }
 void ClearScanData() {
     if(g_scanning.load()){if(g_statusBar)g_statusBar->showMessage(QStringLiteral("Wait for the active scan to finish before clearing its results."),4000);return;}
-    {std::lock_guard<std::mutex> lock(g_dataMutex);g_devices.clear();g_hostedPageMetadata.clear();g_routerPages.clear();g_routerMetadata.clear();g_routerAccessChecks.clear();g_routerVendor=L"Unknown vendor";g_routerModel.clear();g_routerResponseTime=L"Not measured";g_routerMac.clear();g_routerCheckStatus=L"Router has not been checked.";g_scanMessage=L"Scan data cleared.";}
-    g_mapPositions.clear();g_mapUserNavigated=false;g_scanProgress=0;g_scanTotal=0;g_scanPhase=0;g_showOfflineDevices=false;
+    {std::lock_guard<std::mutex> lock(g_dataMutex);g_devices.clear();g_hostedPageMetadata.clear();g_routerPages.clear();g_routerMetadata.clear();g_routerAccessChecks.clear();g_routerVendor=L"Unknown vendor";g_routerModel.clear();g_routerResponseTime=L"Not measured";g_routerMac.clear();g_routerSiteListVersion=L"Not checked";g_routerCheckStatus=L"Router has not been checked.";g_scanMessage=L"Scan data cleared.";}
+    g_mapPositions.clear();g_mapUserNavigated=false;g_scanProgress=0;g_scanTotal=0;g_scanPhase=0;g_routerSiteCheckProgress=0;g_routerSiteCheckTotal=0;g_routerSiteTimeoutCount=0;g_routerSiteBlockedCount=0;g_showOfflineDevices=false;
     if(g_showOfflineToggle){QSignalBlocker blocker(g_showOfflineToggle);g_showOfflineToggle->setChecked(false);}QSettings settings(QStringLiteral("Advanced IP Scanner"),QStringLiteral("Advanced IP Scanner Extended"));settings.setValue(QStringLiteral("Scan/showOfflineV2"),false);
     if(g_resultsSortProxy)g_resultsSortProxy->invalidateFilter();RefreshTable();RefreshMap();RefreshRouterPage();RefreshPrinterTable();UpdateScanProgressUi(false);if(g_statusBar)g_statusBar->showMessage(QStringLiteral("Scan data cleared."),3000);
 }
@@ -2572,7 +2680,7 @@ void InstallQtTabs() {
     QWidget* toolbarSpacer=new QWidget(optionsToolbar);toolbarSpacer->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Preferred);optionsToolbar->addWidget(toolbarSpacer);
     g_clearScanButton=new QPushButton(QStringLiteral("Clear"),optionsToolbar);g_clearScanButton->setObjectName(QStringLiteral("aipsClearScan"));optionsToolbar->addWidget(g_clearScanButton);QObject::connect(g_clearScanButton,&QPushButton::clicked,g_clearScanButton,[](){ClearScanData();});
     g_statusBar=g_mainWidget->findChild<QStatusBar*>();if(!g_statusBar){g_statusBar=g_mainWidget->statusBar();g_createdStatusBar=true;g_statusBar->hide();}
-    auto* resultsFooterTimer=new QTimer(g_mainWidget);resultsFooterTimer->setInterval(250);QObject::connect(resultsFooterTimer,&QTimer::timeout,g_mainWidget,[](){if(g_invisibleWindowsLabel)g_invisibleWindowsLabel->setText(QStringLiteral("Invisible Windows Open: %1").arg(g_invisibleWindowCount.load()));if(g_scanning.load())UpdateScanProgressUi(true);else UpdateResultsFooter();});resultsFooterTimer->start();
+    auto* resultsFooterTimer=new QTimer(g_mainWidget);resultsFooterTimer->setInterval(250);QObject::connect(resultsFooterTimer,&QTimer::timeout,g_mainWidget,[](){if(g_invisibleWindowsLabel)g_invisibleWindowsLabel->setText(QStringLiteral("Invisible Windows Open: %1").arg(g_invisibleWindowCount.load()));if(g_routerSiteProgressLabel&&g_routerSiteProgressBar){const unsigned done=g_routerSiteCheckProgress.load(),total=g_routerSiteCheckTotal.load();const bool running=g_routerSiteCheckRunning.load();std::wstring version;{std::lock_guard<std::mutex> lock(g_dataMutex);version=g_routerSiteListVersion;}if(running&&total==0){g_routerSiteProgressLabel->setText(QStringLiteral("Fetching latest Tranco ranking…"));g_routerSiteProgressBar->setRange(0,100);g_routerSiteProgressBar->setValue(0);g_routerSiteProgressBar->setFormat(QStringLiteral("Fetching…"));}else if(total){const unsigned safeDone=std::min(done,total);g_routerSiteProgressLabel->setText(QStringLiteral("Tranco %1 — %2 / %3 websites checked").arg(Q(version)).arg(safeDone).arg(total));g_routerSiteProgressBar->setRange(0,(int)total);g_routerSiteProgressBar->setValue((int)safeDone);g_routerSiteProgressBar->setFormat(QStringLiteral("%p%"));}else{g_routerSiteProgressLabel->setText(version==L"Unavailable"?QStringLiteral("Latest Tranco ranking unavailable"):QStringLiteral("No ranked-site check yet"));g_routerSiteProgressBar->setRange(0,100);g_routerSiteProgressBar->setValue(0);g_routerSiteProgressBar->setFormat(QStringLiteral("%p%"));}}if(g_scanning.load())UpdateScanProgressUi(true);else UpdateResultsFooter();});resultsFooterTimer->start();
     for(auto* oldBar:g_statusBar->findChildren<QProgressBar*>())oldBar->hide();g_statusBar->setSizeGripEnabled(false);g_statusBar->setMinimumHeight(42);
     g_scanProgressWidget=new QWidget(g_statusBar);g_scanProgressWidget->setObjectName(QStringLiteral("aipsScanProgressPanel"));auto* progressLayout=new QVBoxLayout(g_scanProgressWidget);progressLayout->setContentsMargins(2,1,6,1);progressLayout->setSpacing(1);
     g_scanProgressLabel=new QLabel(QStringLiteral("Ready"),g_scanProgressWidget);g_scanProgressLabel->setObjectName(QStringLiteral("aipsScanProgressLabel"));progressLayout->addWidget(g_scanProgressLabel);
@@ -2608,6 +2716,8 @@ void InstallQtTabs() {
     QWidget* routerPage=new QWidget(g_mainTabs);auto* routerLayout=new QVBoxLayout(routerPage);auto* routerControls=new QHBoxLayout();
     g_routerStatusLabel=new QLabel(QStringLiteral("Router details and hosted pages update as part of each normal scan."),routerPage);
     routerControls->addWidget(g_routerStatusLabel,1);routerLayout->addLayout(routerControls);
+    auto* blockedControls=new QHBoxLayout();g_routerBlockedSearch=new QLineEdit(routerPage);g_routerBlockedSearch->setObjectName(QStringLiteral("aipsBlockedPagesSearch"));g_routerBlockedSearch->setPlaceholderText(QStringLiteral("Search blocked pages"));blockedControls->addWidget(g_routerBlockedSearch,1);g_routerSiteProgressLabel=new QLabel(QStringLiteral("No ranked-site check yet"),routerPage);blockedControls->addWidget(g_routerSiteProgressLabel);g_routerSiteProgressBar=new QProgressBar(routerPage);g_routerSiteProgressBar->setObjectName(QStringLiteral("aipsBlockedPagesProgress"));g_routerSiteProgressBar->setRange(0,100);g_routerSiteProgressBar->setValue(0);g_routerSiteProgressBar->setFormat(QStringLiteral("%p%"));g_routerSiteProgressBar->setFixedWidth(190);blockedControls->addWidget(g_routerSiteProgressBar);routerLayout->addLayout(blockedControls);
+    QObject::connect(g_routerBlockedSearch,&QLineEdit::textChanged,g_routerBlockedSearch,[](const QString&){RefreshRouterPage();});
     g_routerInfo=new QTextBrowser(routerPage);g_routerInfo->setObjectName(QStringLiteral("aipsRouterInfo"));g_routerInfo->setOpenLinks(false);QObject::connect(g_routerInfo,&QTextBrowser::anchorClicked,g_routerInfo,[](const QUrl& target){OpenMapLink(target.toString());});routerLayout->addWidget(g_routerInfo,1);
     g_routerTabIndex=g_mainTabs->addTab(routerPage,QStringLiteral("Router"));
 
@@ -2631,9 +2741,10 @@ void BeginScan(const std::wstring& range) {
     {
         std::lock_guard<std::mutex> lock(g_dataMutex);
         g_devices.clear();g_hostedPageMetadata.clear();g_routerPages.clear();g_routerMetadata.clear();g_routerAccessChecks.clear();
-        g_routerVendor=L"Unknown vendor";g_routerModel.clear();g_routerResponseTime=L"Not measured";g_routerMac.clear();g_routerCheckStatus=L"Router has not been checked.";
+        g_routerVendor=L"Unknown vendor";g_routerModel.clear();g_routerResponseTime=L"Not measured";g_routerMac.clear();g_routerSiteListVersion=L"Not checked";g_routerCheckStatus=L"Router has not been checked.";
         g_scanRange=range;g_scanMessage=L"Scanning with Advanced IP Scanner's original engine…";
     }
+    g_routerSiteCheckProgress=0;g_routerSiteCheckTotal=0;g_routerSiteTimeoutCount=0;g_routerSiteBlockedCount=0;
     g_mapPositions.clear();g_mapUserNavigated=false;
     g_scanProgress=0;g_scanTotal=(unsigned)(last-first+1);g_scanPhase=1;PublishScanPhase(1,L"Discovering devices across the selected range",0,(unsigned)(last-first+1),first,last);if(g_statusLabel){std::lock_guard<std::mutex> lock(g_dataMutex);g_statusLabel->setText(Q(g_scanMessage));}UpdateScanProgressUi(true);
     if(g_resultsSortProxy)g_resultsSortProxy->invalidateFilter();RefreshTable();if(g_mapScene)RefreshMap();RefreshRouterPage();RefreshPrinterTable();
