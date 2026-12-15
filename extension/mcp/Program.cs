@@ -68,7 +68,7 @@ internal static class Program
             Tool("fit_map", "Fit the complete network diagram into the map viewport."),
             Tool("check_router", "Identify the local gateway vendor and check common router web pages. This also runs automatically when a network scan starts."),
             Tool("get_router_info", "Read the latest gateway vendor, model or web server hint, and hosted pages."),
-            Tool("select_tab", "Select one of the scanner tabs.", new JsonObject { ["type"]="object", ["properties"]=new JsonObject { ["tab"]=new JsonObject { ["type"]="string", ["enum"]=new JsonArray("Results","Network map","Printers","Router") } }, ["required"]=new JsonArray("tab") })
+            Tool("select_tab", "Select one of the scanner tabs.", new JsonObject { ["type"]="object", ["properties"]=new JsonObject { ["tab"]=new JsonObject { ["type"]="string", ["enum"]=new JsonArray("Results","Favorites","Network map","Printers","Router") } }, ["required"]=new JsonArray("tab") })
         }
     };
 

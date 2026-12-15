@@ -17,7 +17,7 @@ $mcpServer = Join-Path $repo 'extension\mcp\AdvancedIPScannerMcp.csproj'
 $qtDevKit = Join-Path $env:LOCALAPPDATA 'Temp\AIPSQtSource\qtbase'
 $osIconSource = Join-Path $repo 'extension\native\os_icons'
 $osIconOutput = Join-Path $nativeOut 'os_icons'
-$osIconFiles = @('os_icon_atlas_1.png', 'os_icon_atlas_2.png', 'os_icon_atlas_3.png', 'linux.png', 'apple.png', 'windows.png', 'android.png', 'chromeos.png', 'harmonyos.png', 'wearos.png', 'tizen.png', 'fireos.png', 'webos.png', 'freertos.png', 'freebsd.png')
+$osIconFiles = @('linux.png', 'apple.png', 'windows.png', 'android.png', 'chromeos.png', 'harmonyos.png', 'wearos.png', 'tizen.png', 'fireos.png', 'webos.png', 'freertos.png', 'freebsd.png')
 
 if (-not $vsInstall -or -not (Test-Path -LiteralPath $vsDevCmd) -or -not (Test-Path -LiteralPath $compiler)) {
     throw 'Visual Studio 2022 C++ Build Tools are required. Install the Native Desktop C++ workload and rerun build.ps1.'
@@ -41,7 +41,11 @@ try {
         '/link', '/nologo', '/MACHINE:X86', '/SUBSYSTEM:WINDOWS',
         "/OUT:$nativeOut\AIPSInsightsQt.dll", "/IMPLIB:$nativeOut\AIPSInsightsQt.lib", "/DEF:$moduleDef",
         (Join-Path $qtDevKit 'exports\Qt5Core.lib'), (Join-Path $qtDevKit 'exports\Qt5Gui.lib'), (Join-Path $qtDevKit 'exports\Qt5Widgets.lib'),
+<<<<<<< HEAD
         'Comctl32.lib', 'Iphlpapi.lib', 'Ws2_32.lib', 'Winhttp.lib', 'Dnsapi.lib', 'Crypt32.lib', 'Ole32.lib', 'Windowscodecs.lib', 'User32.lib', 'Gdi32.lib'
+=======
+        'Comctl32.lib', 'Iphlpapi.lib', 'Ws2_32.lib', 'Winhttp.lib', 'Dnsapi.lib', 'User32.lib', 'Gdi32.lib'
+>>>>>>> parent of d2e12cf (f)
     )
     $clLine = ($compilerArgs | ForEach-Object { '"' + $_.Replace('"', '\"') + '"' }) -join ' '
     $line = '"' + $vsDevCmd + '" -arch=x86 -host_arch=x64 >nul && cl ' + $clLine
