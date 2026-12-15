@@ -12,6 +12,7 @@
 #include <windns.h>
 #include <lm.h>
 #include <wincrypt.h>
+#include <wincodec.h>
 #include <QtCore/QCoreApplication>
 #include <QtCore/QTimer>
 #include <QtCore/QString>
@@ -65,13 +66,17 @@
 #include <QtWidgets/QMenu>
 #include <QtWidgets/QMenuBar>
 #include <QtWidgets/QToolButton>
+#include <QtWidgets/QSpinBox>
 #include <QtWidgets/QAction>
 #include <QtWidgets/QScrollBar>
 #include <QtWidgets/QStyle>
 #include <QtGui/QDesktopServices>
+#include <QtGui/QIcon>
 #include <QtGui/QPixmap>
 #include <QtGui/QImage>
 #include <QtGui/QTextDocument>
+#include <QtGui/QTextOption>
+#include <QtGui/QAbstractTextDocumentLayout>
 #include <QtCore/QUrl>
 #include <QtGui/QPen>
 #include <QtGui/QBrush>
@@ -87,8 +92,13 @@
 #include <QtGui/QResizeEvent>
 #include <QtCore/QAbstractItemModel>
 #include <QtCore/QSortFilterProxyModel>
+#include <QtCore/QVariantList>
 #include <QtCore/QRegularExpression>
 #include <QtCore/QBuffer>
+#include <QtCore/QCryptographicHash>
+#include <QtCore/QDir>
+#include <QtCore/QProcess>
+#include <QtCore/QStandardPaths>
 #include <QtCore/QMetaObject>
 #include <QtCore/QSettings>
 #include <QtCore/QDateTime>
@@ -151,6 +161,7 @@ std::atomic<bool> g_upnpDiscovery{true},g_mdnsDiscovery{true},g_wsdDiscovery{tru
 std::atomic<bool> g_hostnameDiscovery{true},g_hostedPageScan{true},g_sharedFolderScan{true},g_printerMetadataScan{true};
 std::atomic<bool> g_routerMetadataScan{true},g_pagePreviewCapture{true},g_pauseRequested{false};
 std::atomic<bool> g_newColoring{false};
+std::atomic<unsigned> g_nameOverlapAttempts{1};
 std::atomic<bool> g_nameDns{true},g_nameNetbios{true},g_nameLlmnr{true},g_nameMdns{true},g_nameSnmp{true},g_nameSmb{true},g_nameBanners{true};
 std::mutex g_pauseMutex;
 std::condition_variable g_pauseCondition;
@@ -188,6 +199,9 @@ QLineEdit* g_rangeEdit = nullptr;
 QLabel* g_statusLabel = nullptr;
 QStatusBar* g_statusBar = nullptr;
 QProgressBar* g_scanProgressBar = nullptr;
+QLabel* g_scanProgressLabel = nullptr;
+QWidget* g_scanProgressWidget = nullptr;
+QLabel* g_invisibleWindowsLabel = nullptr;
 bool g_createdStatusBar = false;
 QGraphicsScene* g_mapScene = nullptr;
 QGraphicsView* g_mapView = nullptr;
@@ -205,7 +219,6 @@ const qreal kMapScanRowStep=760;
 QTextBrowser* g_routerInfo = nullptr;
 QLabel* g_routerStatusLabel = nullptr;
 QPushButton* g_routerButton = nullptr;
-QAbstractButton* g_globalScanButton = nullptr;
 QCheckBox* g_newColoringToggle = nullptr;
 QPushButton* g_printToPrinterButton = nullptr;
 QPushButton* g_openPrinterPageButton = nullptr;
@@ -222,6 +235,8 @@ QAbstractButton* g_ipMaskButton = nullptr;
 QAbstractButton* g_cMaskButton = nullptr;
 QAbstractButton* g_pauseButton = nullptr;
 QAbstractButton* g_originalPauseButton = nullptr;
+QPushButton* g_clearScanButton = nullptr;
+QSpinBox* g_overlapScansInput = nullptr;
 QToolBar* g_optionsToolbar = nullptr;
 QCheckBox* g_showOfflineToggle = nullptr;
 std::wstring g_originalScanButtonText, g_originalScanButtonName, g_originalRangeControlName, g_originalRangeControlText;
@@ -237,8 +252,10 @@ int g_resultsTabIndex = -1;
 QString g_uiTab = QStringLiteral("Results");
 NetworkInfo g_network;
 std::atomic<bool> g_scanning{false};
+std::atomic<bool> g_optimizeSpeed{true};
 std::atomic<bool> g_deviceRefreshPending{false};
 std::atomic<unsigned> g_scanProgress{0};
+std::atomic<unsigned> g_invisibleWindowsOpen{0};
 std::atomic<unsigned> g_scanTotal{0};
 std::atomic<int> g_scanPhase{0};
 std::mutex g_dataMutex;
@@ -280,9 +297,11 @@ std::wstring InferDeviceType(const Device& device);
 std::wstring DetectOperatingSystem(const Device& device);
 std::wstring DisplayDeviceName(const Device& device);
 QString Q(const std::wstring& value);
+std::wstring IpToString(IN_ADDR address);
 bool IsFallbackName(const std::wstring& name, const std::wstring& ip);
 bool IsInferredName(const Device& device);
 bool IsGenericPageTitle(const std::wstring& title);
+QVariantList ExternalHostedPageIcons(const Device& device);
 
 class AugmentedResultsModel final : public QAbstractTableModel {
 public:
@@ -292,9 +311,10 @@ public:
         m_source=source;
         if(m_source) {
             auto refresh=[this](){Refresh();};
-            QObject::connect(m_source,&QAbstractItemModel::dataChanged,this,refresh);
-            QObject::connect(m_source,&QAbstractItemModel::modelReset,this,refresh);
-            QObject::connect(m_source,&QAbstractItemModel::rowsInserted,this,refresh);
+            auto sourceUpdated=[this](){m_sourceRowsHidden=false;Refresh();};
+            QObject::connect(m_source,&QAbstractItemModel::dataChanged,this,sourceUpdated);
+            QObject::connect(m_source,&QAbstractItemModel::modelReset,this,sourceUpdated);
+            QObject::connect(m_source,&QAbstractItemModel::rowsInserted,this,sourceUpdated);
             QObject::connect(m_source,&QAbstractItemModel::rowsRemoved,this,refresh);
             QObject::connect(m_source,&QAbstractItemModel::columnsInserted,this,refresh);
             QObject::connect(m_source,&QAbstractItemModel::columnsRemoved,this,refresh);
@@ -302,24 +322,28 @@ public:
         Refresh();
     }
     int rowCount(const QModelIndex& parent=QModelIndex()) const override {
-        return parent.isValid()?0:(m_source?m_source->rowCount():0)+(int)m_appended.size();
+        return parent.isValid()?0:VisibleSourceRowCount()+(int)m_appended.size();
     }
     int columnCount(const QModelIndex& parent=QModelIndex()) const override {
-        return parent.isValid()?0:(m_source?m_source->columnCount():0)+2;
+        return parent.isValid()?0:(m_source?m_source->columnCount():0)+3;
     }
     QVariant data(const QModelIndex& index,int role=Qt::DisplayRole) const override {
         if(!index.isValid())return QVariant();
         const int sourceColumns=m_source?m_source->columnCount():0;
-        const int sourceRows=m_source?m_source->rowCount():0;
+        const int sourceRows=VisibleSourceRowCount();
         if(index.row()<sourceRows) {
             QString sourceIp=SourceIp(index.row());Device resolved;bool hasResolved=false;
             if(!sourceIp.isEmpty()){std::lock_guard<std::mutex> lock(g_dataMutex);auto found=std::find_if(g_devices.begin(),g_devices.end(),[&](const Device& device){return Q(device.ip)==sourceIp;});if(found!=g_devices.end()){resolved=*found;hasResolved=true;}}
             if(role==Qt::UserRole+1)return sourceIp;
             if(role==Qt::UserRole+2)return hasResolved?resolved.online:DeviceIsOnline(sourceIp);
+            if(role==Qt::UserRole+3)return hasResolved?(int)resolved.ports.size():0;
             if(index.column()==sourceColumns)return role==Qt::DisplayRole&&hasResolved?Q(DetectOperatingSystem(resolved)):QVariant();
-            if(index.column()==sourceColumns+1)return role==Qt::DisplayRole?ServiceForIp(sourceIp):role==Qt::ToolTipRole?QVariant(QStringLiteral("Click to open available services and hosted pages.")):QVariant();
+            if(index.column()==sourceColumns+1){if(role==Qt::UserRole+5)return hasResolved?ExternalHostedPageIcons(resolved):QVariantList();if(role==Qt::ToolTipRole)return QStringLiteral("Captured icons from hosted pages on this device.");return QVariant();}
+            if(index.column()==sourceColumns+2)return role==Qt::DisplayRole?ServiceForIp(sourceIp):role==Qt::ToolTipRole?QVariant(QStringLiteral("Click to open available services and hosted pages.")):QVariant();
             if(index.column()<sourceColumns) {
                 QString header=m_source->headerData(index.column(),Qt::Horizontal,Qt::DisplayRole).toString().toUpper();
+                if(role==Qt::ToolTipRole&&hasResolved&&g_optimizeSpeed.load()&&!resolved.online)return QStringLiteral("IP: %1\nStatus: Offline").arg(sourceIp);
+                if(role==Qt::DisplayRole&&hasResolved&&g_optimizeSpeed.load()&&!resolved.online&&!IsStatusHeader(header)&&!header.contains(QStringLiteral("IP"))&&!header.contains(QStringLiteral("ADDRESS"))&&!header.contains(QStringLiteral("NAME"))&&!header.contains(QStringLiteral("HOST"))&&!header.contains(QStringLiteral("DEVICE"))&&!header.contains(QStringLiteral("COMMENT")))return QString();
                 bool online=hasResolved?resolved.online:DeviceIsOnline(sourceIp);
                 if(IsStatusHeader(header)){
                     if(role==Qt::DisplayRole)return online?QStringLiteral("Online"):QStringLiteral("Offline");
@@ -328,7 +352,7 @@ public:
                 }
                 if(role==Qt::DisplayRole&&hasResolved){QString header=m_source->headerData(index.column(),Qt::Horizontal,Qt::DisplayRole).toString().toUpper();
                     if(header.contains(QStringLiteral("NAME"))||header.contains(QStringLiteral("DEVICE"))||header.contains(QStringLiteral("HOST")))return Q(DisplayDeviceName(resolved));
-                    if(header.contains(QStringLiteral("TYPE"))&&resolved.type!=L"Network device")return Q(InferDeviceType(resolved));
+                    if(header.contains(QStringLiteral("TYPE"))){if(g_optimizeSpeed.load()&&!resolved.online)return QString();if(resolved.type!=L"Network device")return Q(InferDeviceType(resolved));}
                     if(header.contains(QStringLiteral("OPERATING"))||header==QStringLiteral("OS"))return Q(DetectOperatingSystem(resolved));
                     if(header.contains(QStringLiteral("MAC"))&&!resolved.mac.empty())return Q(resolved.mac);
                     if((header.contains(QStringLiteral("COMPANY"))||header.contains(QStringLiteral("MANUFACTURER"))||header.contains(QStringLiteral("VENDOR")))&&!resolved.vendor.empty())return Q(resolved.vendor);
@@ -345,8 +369,10 @@ public:
         const Device& device=m_appended[(size_t)position];
         if(role==Qt::UserRole+1)return Q(device.ip);
         if(role==Qt::UserRole+2)return device.online;
+        if(role==Qt::UserRole+3)return (int)device.ports.size();
         if(index.column()==sourceColumns)return role==Qt::DisplayRole?Q(DetectOperatingSystem(device)):QVariant();
-        if(index.column()==sourceColumns+1){if(role==Qt::DisplayRole)return Q(ServicesText(device));if(role==Qt::ToolTipRole)return QStringLiteral("Click to open available services and hosted pages.");if(role==Qt::ForegroundRole)return QBrush(QColor(0,92,170));if(role==Qt::FontRole){QFont font;font.setUnderline(true);return font;}return QVariant();}
+        if(index.column()==sourceColumns+1)return role==Qt::UserRole+5?ExternalHostedPageIcons(device):role==Qt::ToolTipRole?QVariant(QStringLiteral("Captured icons from hosted pages on this device.")):QVariant();
+        if(index.column()==sourceColumns+2){if(role==Qt::DisplayRole)return Q(ServicesText(device));if(role==Qt::ToolTipRole)return QStringLiteral("Click to open available services and hosted pages.");if(role==Qt::ForegroundRole)return QBrush(QColor(0,92,170));if(role==Qt::FontRole){QFont font;font.setUnderline(true);return font;}return QVariant();}
         if(role==Qt::ToolTipRole) {
             std::wstring details=L"Name: "+DisplayDeviceName(device)+(IsInferredName(device)?L" (not reported by the device)":L"")+L"\nIP: "+device.ip+L"\nType: "+InferDeviceType(device)+L"\nCompany: "+(device.vendor.empty()?L"Unknown":device.vendor)+L"\nServices: "+ServicesText(device);
             for(const auto& page:device.pages)details+=L"\nHosted page: "+page;
@@ -363,7 +389,7 @@ public:
         if(header.contains(QStringLiteral("MAC")))return Q(device.mac);
         if(header.contains(QStringLiteral("IP"))||header.contains(QStringLiteral("ADDRESS")))return Q(device.ip);
         if(header.contains(QStringLiteral("NAME"))||header.contains(QStringLiteral("DEVICE"))||header.contains(QStringLiteral("HOST")))return Q(DisplayDeviceName(device));
-        if(header.contains(QStringLiteral("TYPE")))return Q(InferDeviceType(device));
+        if(header.contains(QStringLiteral("TYPE")))return g_optimizeSpeed.load()&&!device.online?QString():Q(InferDeviceType(device));
         if(header.contains(QStringLiteral("OPERATING"))||header==QStringLiteral("OS"))return Q(DetectOperatingSystem(device));
         if(header.contains(QStringLiteral("COMPANY"))||header.contains(QStringLiteral("MANUFACTURER"))||header.contains(QStringLiteral("VENDOR")))return Q(device.vendor);
         if(header.contains(QStringLiteral("USER")))return Q(device.user);
@@ -372,22 +398,30 @@ public:
     }
     QVariant headerData(int section,Qt::Orientation orientation,int role=Qt::DisplayRole) const override {
         if(orientation==Qt::Horizontal&&role==Qt::DisplayRole&&m_source&&section==m_source->columnCount())return QStringLiteral("Operating system");
-        if(orientation==Qt::Horizontal&&role==Qt::DisplayRole&&m_source&&section==m_source->columnCount()+1)return QStringLiteral("Open services");
-        if(orientation==Qt::Vertical&&m_source&&section>=m_source->rowCount()&&role==Qt::DisplayRole)return QString::number(section+1);
+        if(orientation==Qt::Horizontal&&role==Qt::DisplayRole&&m_source&&section==m_source->columnCount()+1)return QStringLiteral("External icons");
+        if(orientation==Qt::Horizontal&&role==Qt::DisplayRole&&m_source&&section==m_source->columnCount()+2)return QStringLiteral("Open services");
+        if(orientation==Qt::Vertical&&m_source&&section>=VisibleSourceRowCount()&&role==Qt::DisplayRole)return QString::number(section+1);
         return m_source?m_source->headerData(section,orientation,role):QVariant();
     }
     Qt::ItemFlags flags(const QModelIndex& index) const override {
-        if(m_source&&index.row()<m_source->rowCount()&&index.column()<m_source->columnCount())return m_source->flags(m_source->index(index.row(),index.column()));
+        if(m_source&&index.row()<VisibleSourceRowCount()&&index.column()<m_source->columnCount())return m_source->flags(m_source->index(index.row(),index.column()));
         return Qt::ItemIsEnabled|Qt::ItemIsSelectable;
     }
-    int SourceRowCount() const { return m_source?m_source->rowCount():0; }
+    int SourceRowCount() const { return VisibleSourceRowCount(); }
+    void ClearSourceRows() {
+        if(!m_source)return;
+        int rows=m_source->rowCount();
+        if(rows>0&&!m_source->removeRows(0,rows))m_sourceRowsHidden=true;
+        Refresh();
+    }
     QString IpForRow(int row) const {
-        const int sourceRows=m_source?m_source->rowCount():0;
+        const int sourceRows=VisibleSourceRowCount();
         if(row<sourceRows)return SourceIp(row);
         int position=row-sourceRows;return position>=0&&position<(int)m_appended.size()?Q(m_appended[(size_t)position].ip):QString();
     }
     void Refresh() { std::vector<Device> updated=AppendedDevices();beginResetModel();m_appended=std::move(updated);endResetModel(); }
 private:
+    int VisibleSourceRowCount() const { return m_source&&!m_sourceRowsHidden?m_source->rowCount():0; }
     static bool IsStatusHeader(const QString& header) { return header.contains(QStringLiteral("STATUS"))||header.contains(QStringLiteral("ALIVE"))||header.contains(QStringLiteral("STATE")); }
     bool IsStatusColumn(int column) const { return m_source&&column<m_source->columnCount()&&IsStatusHeader(m_source->headerData(column,Qt::Horizontal,Qt::DisplayRole).toString().toUpper()); }
     bool DeviceIsOnline(const QString& ip) const { if(ip.isEmpty())return true;std::lock_guard<std::mutex> lock(g_dataMutex);for(const auto& device:g_devices)if(Q(device.ip)==ip)return device.online;return true; }
@@ -413,11 +447,12 @@ private:
     }
     std::vector<Device> AppendedDevices() const {
         std::vector<Device> devices;{std::lock_guard<std::mutex> lock(g_dataMutex);devices=g_devices;}
-        if(!m_source||devices.empty())return devices;std::vector<QString> existing;
+        if(!m_source||m_sourceRowsHidden||devices.empty())return devices;std::vector<QString> existing;
         for(int row=0;row<m_source->rowCount();++row){QString ip=SourceIp(row);if(!ip.isEmpty())existing.push_back(ip);}
         devices.erase(std::remove_if(devices.begin(),devices.end(),[&](const Device& device){return std::find(existing.begin(),existing.end(),Q(device.ip))!=existing.end();}),devices.end());return devices;
     }
     QAbstractItemModel* m_source=nullptr;
+    bool m_sourceRowsHidden=false;
     std::vector<Device> m_appended;
 };
 
@@ -428,6 +463,35 @@ public:
         QStyleOptionViewItem adjusted=option;initStyleOption(&adjusted,index);adjusted.rect.adjust(16,0,0,0);QStyledItemDelegate::paint(painter,adjusted,index);
         painter->save();painter->setRenderHint(QPainter::Antialiasing,true);painter->setPen(Qt::NoPen);painter->setBrush(index.data(Qt::UserRole+2).toBool()?QColor(35,155,79):QColor(205,58,58));painter->drawEllipse(QRectF(option.rect.left()+5,option.rect.center().y()-4,8,8));painter->restore();
     }
+};
+class ExternalIconDelegate final : public QStyledItemDelegate {
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+    void paint(QPainter* painter,const QStyleOptionViewItem& option,const QModelIndex& index) const override {
+        QStyleOptionViewItem adjusted=option;initStyleOption(&adjusted,index);adjusted.text.clear();adjusted.icon=QIcon();QStyledItemDelegate::paint(painter,adjusted,index);
+        const QVariantList icons=index.data(Qt::UserRole+5).toList();if(icons.isEmpty())return;
+        painter->save();painter->setRenderHint(QPainter::SmoothPixmapTransform,true);int count=std::min(2,icons.size());int iconSize=18;int gap=3;int total=count*iconSize+(count-1)*gap;int x=option.rect.left()+(option.rect.width()-total)/2;int y=option.rect.top()+(option.rect.height()-iconSize)/2;
+        for(int i=0;i<count;++i){QImage image=icons.at(i).value<QImage>();if(!image.isNull())painter->drawImage(QRect(x+i*(iconSize+gap),y,iconSize,iconSize),image);}
+        painter->restore();
+    }
+    QSize sizeHint(const QStyleOptionViewItem& option,const QModelIndex& index) const override {QSize size=QStyledItemDelegate::sizeHint(option,index);size.setWidth(std::max(size.width(),48));return size;}
+};
+class RouterDividerDelegate final : public QStyledItemDelegate {
+public:
+    RouterDividerDelegate(QAbstractItemDelegate* inner,QObject* parent):QStyledItemDelegate(parent),m_inner(inner){}
+    void paint(QPainter* painter,const QStyleOptionViewItem& option,const QModelIndex& index) const override {
+        if(m_inner)m_inner->paint(painter,option,index);else QStyledItemDelegate::paint(painter,option,index);
+        QString gateway=Q(g_network.gatewayText);if(gateway.isEmpty())gateway=Q(IpToString(g_network.gateway));if(gateway.isEmpty()||index.data(Qt::UserRole+1).toString()!=gateway)return;
+        painter->save();painter->setPen(QPen(QColor(116,128,142),1));painter->drawLine(option.rect.left(),option.rect.bottom(),option.rect.right(),option.rect.bottom());painter->restore();
+    }
+    QSize sizeHint(const QStyleOptionViewItem& option,const QModelIndex& index) const override {return m_inner?m_inner->sizeHint(option,index):QStyledItemDelegate::sizeHint(option,index);}
+    QWidget* createEditor(QWidget* parent,const QStyleOptionViewItem& option,const QModelIndex& index) const override {return m_inner?m_inner->createEditor(parent,option,index):QStyledItemDelegate::createEditor(parent,option,index);}
+    void setEditorData(QWidget* editor,const QModelIndex& index) const override {if(m_inner)m_inner->setEditorData(editor,index);else QStyledItemDelegate::setEditorData(editor,index);}
+    void setModelData(QWidget* editor,QAbstractItemModel* model,const QModelIndex& index) const override {if(m_inner)m_inner->setModelData(editor,model,index);else QStyledItemDelegate::setModelData(editor,model,index);}
+    void updateEditorGeometry(QWidget* editor,const QStyleOptionViewItem& option,const QModelIndex& index) const override {if(m_inner)m_inner->updateEditorGeometry(editor,option,index);else QStyledItemDelegate::updateEditorGeometry(editor,option,index);}
+    bool editorEvent(QEvent* event,QAbstractItemModel* model,const QStyleOptionViewItem& option,const QModelIndex& index) override {return m_inner?m_inner->editorEvent(event,model,option,index):QStyledItemDelegate::editorEvent(event,model,option,index);}
+private:
+    QAbstractItemDelegate* m_inner;
 };
 bool IsResultsStatusHeader(const QString& header) { return header.contains(QStringLiteral("STATUS"))||header.contains(QStringLiteral("ALIVE"))||header.contains(QStringLiteral("STATE")); }
 
@@ -443,7 +507,21 @@ protected:
         return sourceModel()->data(sourceModel()->index(sourceRow,0,sourceParent),Qt::UserRole+2).toBool();
     }
     bool lessThan(const QModelIndex& left,const QModelIndex& right) const override {
+        QString gateway=Q(g_network.gatewayText);
+        if(gateway.isEmpty())gateway=Q(IpToString(g_network.gateway));
+        bool leftRouter=!gateway.isEmpty()&&left.data(Qt::UserRole+1).toString()==gateway;
+        bool rightRouter=!gateway.isEmpty()&&right.data(Qt::UserRole+1).toString()==gateway;
+        if(leftRouter!=rightRouter)return sortOrder()==Qt::AscendingOrder?leftRouter:!leftRouter;
         QString header=sourceModel()->headerData(left.column(),Qt::Horizontal,Qt::DisplayRole).toString().toUpper();
+        bool nameColumn=header.contains(QStringLiteral("NAME"))||header.contains(QStringLiteral("HOST"));
+        bool missingLast=nameColumn||header.contains(QStringLiteral("OPERATING"))||header==QStringLiteral("OS")||header.contains(QStringLiteral("MANUFACTURER"))||header.contains(QStringLiteral("COMPANY"))||header.contains(QStringLiteral("VENDOR"))||header.contains(QStringLiteral("MAC"));
+        if(missingLast){auto missing=[&](const QModelIndex& index){QString value=index.data().toString().trimmed();QString lower=value.toLower();return value.isEmpty()||lower.startsWith(QStringLiteral("unknown"))||lower==QStringLiteral("n/a")||lower==QStringLiteral("00:00:00:00:00:00")||(nameColumn&&value==index.data(Qt::UserRole+1).toString());};bool a=missing(left),b=missing(right);if(a!=b)return sortOrder()==Qt::AscendingOrder?!a:a;}
+        if(header==QStringLiteral("OPEN SERVICES")){
+            int a=left.data(Qt::UserRole+3).toInt(),b=right.data(Qt::UserRole+3).toInt();if(a!=b)return a<b;
+            int order=QString::compare(left.data().toString(),right.data().toString(),Qt::CaseInsensitive);
+            if(order==0)order=QString::compare(left.data(Qt::UserRole+1).toString(),right.data(Qt::UserRole+1).toString(),Qt::CaseInsensitive);
+            return order<0;
+        }
         if(header.contains(QStringLiteral("IP"))||header.contains(QStringLiteral("ADDRESS"))){
             uint32_t a=IPv4Number(sourceModel()->data(left,Qt::DisplayRole).toString().toStdWString()),b=IPv4Number(sourceModel()->data(right,Qt::DisplayRole).toString().toStdWString());if(a!=UINT32_MAX&&b!=UINT32_MAX)return a<b;
         }
@@ -685,9 +763,10 @@ std::wstring HttpPageRecord(const std::wstring& url,const std::wstring& status,c
     const std::wstring& effectiveUrl=finalUrl.empty()?url:finalUrl;
     return effectiveUrl+L" (HTTP "+status+L")";
 }
+std::wstring HttpTimeoutPageRecord(const std::wstring& url) { return url+L" (timeout)"; }
 void NormalizePageRecords(std::vector<std::wstring>& pages) {
     std::vector<std::wstring> unique;std::unordered_map<std::wstring,size_t> indices;
-    for(const auto& page:pages){int code=PageCode(page);if(!code||code==404)continue;QString redirected=PageRedirectUrl(page);std::wstring effective=redirected.isEmpty()?page:HttpPageRecord(redirected.toStdWString(),std::to_wstring(code),L"");QString keyText=CanonicalUrlKey(PageUrl(effective));if(keyText.isEmpty())continue;std::wstring key=keyText.toStdWString();auto found=indices.find(key);if(found==indices.end()){indices.emplace(key,unique.size());unique.push_back(std::move(effective));}else if(PageCode(unique[found->second])!=200&&code==200)unique[found->second]=std::move(effective);}
+    for(const auto& page:pages){int code=PageCode(page);bool timeout=Q(page).contains(QStringLiteral("timeout"),Qt::CaseInsensitive);if((!code&&!timeout)||code==404)continue;QString redirected=PageRedirectUrl(page);std::wstring effective=redirected.isEmpty()?page:HttpPageRecord(redirected.toStdWString(),std::to_wstring(code),L"");QString keyText=CanonicalUrlKey(PageUrl(effective));if(keyText.isEmpty())continue;std::wstring key=keyText.toStdWString();auto found=indices.find(key);if(found==indices.end()){indices.emplace(key,unique.size());unique.push_back(std::move(effective));}else{int existingCode=PageCode(unique[found->second]);if((existingCode==0&&code>0)||(existingCode!=200&&code==200))unique[found->second]=std::move(effective);}}
     pages=std::move(unique);
 }
 std::vector<unsigned short> ProbeOpenPorts(IN_ADDR address) {
@@ -956,8 +1035,9 @@ bool RunOriginalConsoleScanBatch(const std::wstring& inputRange,std::vector<Devi
     if(!CreateProcessW(console.c_str(),mutableCommand.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,folder.c_str(),&startup,&process)){
         error=L"Could not start Advanced IP Scanner's original console engine.";return false;
     }
+    // Keep the original two-minute allowance so slow subnet batches can finish and return devices.
     DWORD wait=WaitForSingleObject(process.hProcess,120000);
-    if(wait!=WAIT_OBJECT_0){TerminateProcess(process.hProcess,1);WaitForSingleObject(process.hProcess,2000);CloseHandle(process.hThread);CloseHandle(process.hProcess);DeleteFileW(output.c_str());error=L"A scan batch timed out for range "+range+L".";return false;}
+    if(wait!=WAIT_OBJECT_0){TerminateProcess(process.hProcess,1);WaitForSingleObject(process.hProcess,2000);CloseHandle(process.hThread);CloseHandle(process.hProcess);DeleteFileW(output.c_str());error=L"The original scanner timed out after 120 seconds for range "+range+L".";return false;}
     DWORD exitCode=1;GetExitCodeProcess(process.hProcess,&exitCode);CloseHandle(process.hThread);CloseHandle(process.hProcess);
     HANDLE file=CreateFileW(output.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
     if(file==INVALID_HANDLE_VALUE){error=exitCode==0?L"The original scanner returned no result file.":L"The original scanner failed.";return false;}
@@ -997,16 +1077,20 @@ bool RunOriginalConsoleScanBatch(const std::wstring& inputRange,std::vector<Devi
 std::wstring FormatRange(uint32_t first,uint32_t last) {
     IN_ADDR a{},b{};a.s_addr=htonl(first);b.s_addr=htonl(last);return first==last?IpToString(a):IpToString(a)+L"-"+IpToString(b);
 }
+void ClearOfflineDeviceDetails(Device& device) {
+    device.name=device.ip;device.type.clear();device.os.clear();device.mac.clear();device.vendor.clear();device.model.clear();device.user.clear();device.printerInfo.clear();device.ttl=0;
+    device.ports.clear();device.pages.clear();device.shares.clear();device.sharedFiles.clear();device.detailsScanned=false;device.portsScanned=false;device.observed=false;
+}
 void MergeDiscoveredDevices(const std::vector<Device>& found) {
     std::lock_guard<std::mutex> lock(g_dataMutex);
     for(const auto& item:found){auto existing=std::find_if(g_devices.begin(),g_devices.end(),[&](const Device& d){return d.ip==item.ip;});
-        if(existing==g_devices.end()){Device added=item;NormalizePageRecords(added.pages);g_devices.push_back(std::move(added));continue;}
+        if(existing==g_devices.end()){Device added=item;NormalizePageRecords(added.pages);if(g_optimizeSpeed.load()&&!added.online)ClearOfflineDeviceDetails(added);g_devices.push_back(std::move(added));continue;}
         if(IsInferredName(*existing)&&!IsInferredName(item))existing->name=item.name;
         if(existing->type.empty()||existing->type==L"Network device")existing->type=item.type;if(existing->os.empty())existing->os=item.os;
         if(existing->mac.empty())existing->mac=item.mac;if(existing->vendor.empty())existing->vendor=item.vendor;if(existing->model.empty())existing->model=item.model;if(existing->user.empty())existing->user=item.user;if(existing->printerInfo.empty())existing->printerInfo=item.printerInfo;if(existing->ttl==0)existing->ttl=item.ttl;
         AddUnique(existing->pages,item.pages);NormalizePageRecords(existing->pages);AddUnique(existing->shares,item.shares);AddUnique(existing->sharedFiles,item.sharedFiles);
         for(auto port:item.ports)if(std::find(existing->ports.begin(),existing->ports.end(),port)==existing->ports.end())existing->ports.push_back(port);
-        existing->online=item.online;existing->observed=existing->observed||item.observed;existing->detailsScanned=existing->detailsScanned||item.detailsScanned;existing->portsScanned=existing->portsScanned||item.portsScanned;existing->type=InferDeviceType(*existing);
+        existing->online=item.online;existing->observed=existing->observed||item.observed;existing->detailsScanned=existing->detailsScanned||item.detailsScanned;existing->portsScanned=existing->portsScanned||item.portsScanned;if(g_optimizeSpeed.load()&&!existing->online)ClearOfflineDeviceDetails(*existing);else existing->type=InferDeviceType(*existing);
         std::sort(existing->ports.begin(),existing->ports.end());
     }
     std::sort(g_devices.begin(),g_devices.end(),[](const Device&a,const Device&b){return IPv4Number(a.ip)<IPv4Number(b.ip);});
@@ -1020,10 +1104,10 @@ void PublishScanPhase(int phase,const std::wstring& label,unsigned progress,unsi
     {std::lock_guard<std::mutex> lock(g_dataMutex);g_scanMessage=std::move(message);}PostMessageW(g_main,kScanStatusMessage,0,0);
 }
 void EnrichDevice(Device& device) {
-    if(!device.online)return;
+    if(!device.online){if(g_optimizeSpeed.load())ClearOfflineDeviceDetails(device);return;}
     IN_ADDR address{};if(InetPtonW(AF_INET,device.ip.c_str(),&address)!=1)return;
     if(!device.portsScanned){if(!ConfiguredPorts().empty())device.ports=ProbeOpenPorts(address);device.portsScanned=true;}
-    if(g_hostnameDiscovery.load()&&IsInferredName(device)){device.name=ResolveDeviceName(address,device.ports,HasPort(device,445)||HasPort(device,139));if(g_nameBanners.load()&&IsInferredName(device))device.name=BannerHostName(address,device.ports);}
+    if(g_hostnameDiscovery.load()&&IsInferredName(device)){unsigned attempts=std::max(1u,std::min(10u,g_nameOverlapAttempts.load()));for(unsigned attempt=0;attempt<attempts&&IsInferredName(device);++attempt){std::wstring resolved=ResolveDeviceName(address,device.ports,HasPort(device,445)||HasPort(device,139));if(!resolved.empty()&&IsValidDeviceName(resolved))device.name=Trim(resolved);if(g_nameBanners.load()&&IsInferredName(device)){resolved=BannerHostName(address,device.ports);if(!resolved.empty()&&IsValidDeviceName(resolved))device.name=Trim(resolved);}}}
     if(device.vendor.empty()&&!device.mac.empty()){
         unsigned char mac[6]{};unsigned int b[6]{};
         if(swscanf_s(device.mac.c_str(),L"%x:%x:%x:%x:%x:%x",&b[0],&b[1],&b[2],&b[3],&b[4],&b[5])==6){for(int i=0;i<6;++i)mac[i]=(unsigned char)b[i];device.vendor=LookupVendor(mac,6);}
@@ -1080,7 +1164,7 @@ bool RunOriginalConsoleScan(const std::wstring& cidr,std::wstring& error) {
     if(chunks.empty()){error=L"No addresses are available in this range.";return false;}
     const unsigned addressCount=(unsigned)(last-first+1);g_scanTotal=addressCount;g_scanProgress=0;g_scanPhase=1;PublishScanPhase(1,L"Discovering devices across the selected range",0,addressCount,first,last);
     std::atomic<size_t> next{0};std::atomic<bool> anySuccess{false};std::atomic<unsigned> completed{0};std::mutex errorMutex;
-    std::thread quickDiscovery([first,last](){DiscoverHostsQuickly(first,last);});
+    std::thread quickDiscovery([first,last,&anySuccess](){DiscoverHostsQuickly(first,last);anySuccess=true;});
     std::thread identityDiscovery([first,last](){if(!g_upnpDiscovery.load())return;for(const auto& device:DiscoverUpnpDevices()){while(PauseGate()){}IN_ADDR address{};if(InetPtonW(AF_INET,device.ip.c_str(),&address)!=1)continue;uint32_t host=ntohl(address.S_un.S_addr);if(host<first||host>last)continue;MergeDiscoveredDevices({device});PostMessageW(g_main,kDevicesChangedMessage,0,0);}});
     std::thread mdnsDiscovery([first,last](){if(!g_mdnsDiscovery.load())return;for(const auto& device:DiscoverMdnsDevices()){while(PauseGate()){}IN_ADDR address{};if(InetPtonW(AF_INET,device.ip.c_str(),&address)!=1)continue;uint32_t host=ntohl(address.S_un.S_addr);if(host<first||host>last)continue;MergeDiscoveredDevices({device});PostMessageW(g_main,kDevicesChangedMessage,0,0);}});
     std::thread wsdDiscovery([first,last](){if(!g_wsdDiscovery.load())return;for(const auto& device:DiscoverWsdDevices()){while(PauseGate()){}IN_ADDR address{};if(InetPtonW(AF_INET,device.ip.c_str(),&address)!=1)continue;uint32_t host=ntohl(address.S_un.S_addr);if(host<first||host>last)continue;MergeDiscoveredDevices({device});PostMessageW(g_main,kDevicesChangedMessage,0,0);}});
@@ -1128,7 +1212,7 @@ std::string StateJson() {
     std::string out="{\"running\":";out+=(g_scanning.load()?"true":"false");out+=",\"ready\":";out+=(g_extensionReady.load()?"true":"false");
     out+=",\"range\":\""+JsonEscape(currentRange)+"\",\"localIp\":\""+JsonEscape(g_network.localText)+"\",\"gateway\":\""+JsonEscape(g_network.gatewayText)+"\",\"currentTab\":\""+JsonEscape(g_uiTab.toStdWString())+"\",\"scanButtonHooked\":";out+=(g_originalScanButton?"true":"false");
     out+=",\"scanButtonText\":\""+JsonEscape(g_originalScanButtonText)+"\",\"scanButtonObjectName\":\""+JsonEscape(g_originalScanButtonName)+"\",\"rangeControlText\":\""+JsonEscape(g_originalRangeControlText)+"\",\"rangeControlObjectName\":\""+JsonEscape(g_originalRangeControlName)+"\"";
-    out+=",\"scanButtonCurrentText\":\""+JsonEscape(g_scanButtonUiText)+"\",\"scanUiActive\":";out+=(g_scanUiActive.load()?"true":"false");out+=",\"bottomProgressVisible\":";out+=(g_bottomProgressVisible.load()?"true":"false");out+=",\"bottomProgressValue\":"+std::to_string(g_bottomProgressValue.load())+",\"bottomProgressMaximum\":"+std::to_string(g_bottomProgressMaximum.load());
+    out+=",\"scanButtonCurrentText\":\""+JsonEscape(g_scanButtonUiText)+"\",\"scanUiActive\":";out+=(g_scanUiActive.load()?"true":"false");out+=",\"bottomProgressVisible\":";out+=(g_bottomProgressVisible.load()?"true":"false");out+=",\"bottomProgressValue\":"+std::to_string(g_bottomProgressValue.load())+",\"bottomProgressMaximum\":"+std::to_string(g_bottomProgressMaximum.load())+",\"invisibleWindowsOpen\":"+std::to_string(g_invisibleWindowsOpen.load())+",\"overlapScanAttempts\":"+std::to_string(g_nameOverlapAttempts.load());
     out+=",\"resultsViewClass\":\""+JsonEscape(g_resultsViewClass)+"\",\"resultsViewName\":\""+JsonEscape(g_resultsViewName)+"\",\"resultsViewAvailable\":";out+=(g_resultsViewAvailable.load()?"true":"false");out+=",\"sourceRows\":"+std::to_string(g_resultsSourceRows.load())+",\"resultsLastRow\":\""+JsonEscape(g_resultsLastRowPreview)+"\"";
     out+=",\"deviceCount\":"+std::to_string(g_devices.size())+",\"resultsRows\":"+std::to_string(g_resultsProxyRows.load())+",\"resultsColumns\":"+std::to_string(g_resultsProxyColumns.load())+",\"resultsViewVisible\":"+(g_resultsWidgetVisible.load()?"true":"false")+",\"resultsVisibleRows\":"+std::to_string(g_resultsVisibleRows.load())+",\"showOfflineDevices\":"+(g_showOfflineDevices.load()?"true":"false")+",\"ipSubnetSelected\":"+(g_useIpMask.load()?"true":"false")+",\"classCSelected\":"+(g_useClassC.load()?"true":"false")+",\"mapNodes\":"+std::to_string(g_mapNodeCount.load())+",\"mapConnectors\":"+std::to_string(g_mapConnectorCount.load())+",\"mapHostedPages\":"+std::to_string(g_mapPageCount.load())+",\"mapLockedNodes\":"+std::to_string(g_mapLockedNodeCount.load())+",\"mapPreviewReady\":"+std::to_string(previewReady)+",\"mapPreviewPending\":"+std::to_string(previewPending)+",\"mapLastMovedNode\":\""+JsonEscape(g_mapLastMovedNode)+"\",\"mapLastX\":"+std::to_string(g_mapLastX)+",\"mapLastY\":"+std::to_string(g_mapLastY)+",\"servicesChecked\":"+std::to_string(ConfiguredPorts().size())+",\"paused\":"+(g_pauseRequested.load()?"true":"false")+",\"progress\":"+std::to_string(g_scanProgress.load())+",\"total\":"+std::to_string(g_scanTotal.load())+",\"status\":\""+JsonEscape(status)+"\"}";
     return out;
@@ -1203,10 +1287,13 @@ void RefreshPrinterTable() {
 void UpdateScanProgressUi(bool scanning) {
     std::wstring buttonText=scanning?L"Scanning…":g_originalScanButtonText;{std::lock_guard<std::mutex> lock(g_dataMutex);g_scanButtonUiText=buttonText;}
     if(g_originalScanButton){g_originalScanButton->setText(Q(buttonText));g_originalScanButton->setEnabled(!scanning);}
-    if(g_globalScanButton){g_globalScanButton->setText(scanning?QStringLiteral("Scanning…"):QStringLiteral("Scan"));g_globalScanButton->setEnabled(!scanning);}
+    if(g_clearScanButton)g_clearScanButton->setEnabled(!scanning);
     unsigned progress=g_scanProgress.load(),total=g_scanTotal.load();g_scanUiActive=scanning;g_bottomProgressVisible=(scanning&&g_scanProgressBar);g_bottomProgressValue=scanning?std::min(progress,total):0;g_bottomProgressMaximum=scanning?total:0;
-    if(g_scanProgressBar){g_scanProgressBar->setVisible(scanning);if(scanning){unsigned percent=total?(unsigned)(((uint64_t)std::min(progress,total)*100u)/total):0;QString phase=g_scanPhase.load()==1?QStringLiteral("Discovering devices"):g_scanPhase.load()==2?QStringLiteral("Checking device details"):g_scanPhase.load()==3?QStringLiteral("Checking router"):QStringLiteral("Scanning");g_scanProgressBar->setRange(0,100);g_scanProgressBar->setValue((int)percent);g_scanProgressBar->setFormat(phase+QStringLiteral(" — %p%"));g_scanProgressBar->setToolTip(QString::number(percent)+QStringLiteral("%"));}else{g_scanProgressBar->setRange(0,100);g_scanProgressBar->setValue(0);g_scanProgressBar->setFormat(QStringLiteral("%p%"));}}
-    if(g_statusBar){g_statusBar->setVisible(scanning||!g_createdStatusBar);if(scanning){std::wstring message;{std::lock_guard<std::mutex> lock(g_dataMutex);message=g_scanMessage;}g_statusBar->showMessage(Q(message));}else g_statusBar->showMessage(ResultsFooterText());}
+    std::wstring wideMessage;{std::lock_guard<std::mutex> lock(g_dataMutex);wideMessage=g_scanMessage;}QString message=Q(wideMessage);
+    if(g_scanProgressWidget)g_scanProgressWidget->setVisible(scanning);
+    if(g_scanProgressLabel&&scanning)g_scanProgressLabel->setText(message);
+    if(g_scanProgressBar){g_scanProgressBar->setVisible(scanning);if(scanning){unsigned percent=total?(unsigned)(((uint64_t)std::min(progress,total)*100u)/total):0;g_scanProgressBar->setRange(0,100);g_scanProgressBar->setValue((int)percent);g_scanProgressBar->setFormat(QStringLiteral("%p%"));g_scanProgressBar->setToolTip(QString::number(percent)+QStringLiteral("%"));}else{g_scanProgressBar->setRange(0,100);g_scanProgressBar->setValue(0);g_scanProgressBar->setFormat(QStringLiteral("%p%"));}}
+    if(g_statusBar){g_statusBar->setVisible(scanning||!g_createdStatusBar);if(scanning)g_statusBar->clearMessage();else g_statusBar->showMessage(ResultsFooterText());}
 }
 void ShowTelnetSession(const QString& host,unsigned short port) {
     SOCKET socketHandle=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);if(socketHandle==INVALID_SOCKET){QMessageBox::warning(g_mainWidget,QStringLiteral("Telnet"),QStringLiteral("Could not create a network connection."));return;}
@@ -1218,10 +1305,10 @@ void ShowTelnetSession(const QString& host,unsigned short port) {
 }
 void ShowCompletedProgressUi() {
     if(!g_scanProgressBar)return;
-    g_scanProgressBar->setRange(0,100);g_scanProgressBar->setValue(100);g_scanProgressBar->setVisible(true);
+    g_scanProgressBar->setRange(0,100);g_scanProgressBar->setValue(100);g_scanProgressBar->setVisible(true);if(g_scanProgressLabel){std::lock_guard<std::mutex> lock(g_dataMutex);g_scanProgressLabel->setText(Q(g_scanMessage));}if(g_scanProgressWidget)g_scanProgressWidget->setVisible(true);
     if(g_statusBar)g_statusBar->setVisible(true);
     g_bottomProgressVisible=true;g_bottomProgressValue=100;g_bottomProgressMaximum=100;
-    QTimer::singleShot(900,g_mainWidget,[](){if(g_scanning.load()||!g_scanProgressBar)return;g_scanProgressBar->setVisible(false);g_bottomProgressVisible=false;g_bottomProgressValue=0;g_bottomProgressMaximum=0;});
+    QTimer::singleShot(1400,g_mainWidget,[](){if(g_scanning.load()||!g_scanProgressBar)return;g_scanProgressBar->setVisible(false);if(g_scanProgressWidget)g_scanProgressWidget->setVisible(false);g_bottomProgressVisible=false;g_bottomProgressValue=0;g_bottomProgressMaximum=0;});
 }
 void OpenMapLink(const QString& target) {
     QUrl url(target);
@@ -1405,8 +1492,9 @@ public:
     using QStyledItemDelegate::QStyledItemDelegate;
     void paint(QPainter* painter,const QStyleOptionViewItem& option,const QModelIndex& index) const override {
         QPixmap icon=OperatingSystemBadge(index.data(Qt::DisplayRole).toString());if(icon.isNull()){QStyledItemDelegate::paint(painter,option,index);return;}
-        QStyleOptionViewItem adjusted=option;initStyleOption(&adjusted,index);adjusted.rect.adjust(24,0,0,0);QStyledItemDelegate::paint(painter,adjusted,index);
-        painter->save();painter->setClipRect(option.rect);painter->setRenderHint(QPainter::SmoothPixmapTransform,true);painter->drawPixmap(QPoint(option.rect.left()+2,option.rect.center().y()-icon.height()/2),icon);painter->restore();
+        QStyleOptionViewItem background=option;initStyleOption(&background,index);background.text.clear();background.icon=QIcon();QStyledItemDelegate::paint(painter,background,index);
+        painter->save();painter->setClipRect(option.rect);painter->setRenderHint(QPainter::SmoothPixmapTransform,true);painter->drawPixmap(QPoint(option.rect.left()+2,option.rect.center().y()-icon.height()/2),icon);
+        QRect textRect=option.rect.adjusted(26,0,-4,0);QString text=option.fontMetrics.elidedText(index.data(Qt::DisplayRole).toString(),Qt::ElideRight,textRect.width());QPalette::ColorRole role=(option.state&QStyle::State_Selected)?QPalette::HighlightedText:QPalette::Text;painter->setPen(option.palette.color(role));painter->setFont(option.font);painter->drawText(textRect,option.displayAlignment|Qt::TextSingleLine,text);painter->restore();
     }
     QSize sizeHint(const QStyleOptionViewItem& option,const QModelIndex& index) const override {
         QSize size=QStyledItemDelegate::sizeHint(option,index);if(!OperatingSystemBadge(index.data(Qt::DisplayRole).toString()).isNull())size.rwidth()+=24;size.setHeight(std::max(size.height(),24));return size;
@@ -1415,6 +1503,15 @@ public:
 QSize HostedPreviewSize(qreal cardWidth) {int width=std::max(1,(int)std::floor(cardWidth-24));return QSize(width,std::max(1,(width*9+8)/16));}
 qreal HostedPreviewBodyOffset(qreal cardWidth) {return 31+HostedPreviewSize(cardWidth).height()+8;}
 class MapConnectorItem;
+class MapLinkTextItem final : public QGraphicsTextItem {
+public:
+    using QGraphicsTextItem::QGraphicsTextItem;
+protected:
+    void mousePressEvent(QGraphicsSceneMouseEvent* event) override {
+        if(event->button()==Qt::LeftButton&&document()&&document()->documentLayout()){QString target=document()->documentLayout()->anchorAt(event->pos());if(!target.isEmpty()){OpenMapLink(target);event->accept();return;}}
+        QGraphicsTextItem::mousePressEvent(event);
+    }
+};
 class MapCardItem final : public QGraphicsPathItem {
 public:
     MapCardItem(const QString& id,qreal width,const QString& title,const QString& html,const QColor& fill,const QColor& edge,int onlineDot=-1,bool movable=true,bool group=false,const QImage& preview=QImage(),bool pageIcon=false,const QString& osName=QString())
@@ -1429,9 +1526,10 @@ public:
         auto* heading=new QGraphicsTextItem(this);m_heading=heading;heading->setFont(g_mainWidget?g_mainWidget->font():QFont());
         QString dot;if(onlineDot>=0)dot=QStringLiteral("<span style=\"color:%1\">●&nbsp;</span>").arg(onlineDot?QStringLiteral("#2ca05b"):QStringLiteral("#cd3e3e"));
         heading->setHtml(dot+QStringLiteral("<b>%1</b>").arg(Html(ElideHeading(title,pageIcon?width-48:width-(m_osIconItem?52:24),heading->font()))));heading->setDefaultTextColor(QColor(35,49,64));heading->setTextInteractionFlags(Qt::NoTextInteraction);heading->setTextWidth(-1);heading->setPos(pageIcon?32:12,7);
+        if(!pageIcon){heading->setHtml(dot+QStringLiteral("<b>%1</b>").arg(Html(title)));heading->setTextWidth(width-(m_osIconItem?52:24));QTextOption wrap=heading->document()->defaultTextOption();wrap.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);heading->document()->setDefaultTextOption(wrap);}
         QFont bodyFont=g_mainWidget?g_mainWidget->font():QFont();bodyFont.setPointSize(std::max(8,bodyFont.pointSize()-1));
-        qreal bodyY=pageIcon?142:31;if(!preview.isNull()){QPixmap snapshot=QPixmap::fromImage(preview).scaled(HostedPreviewSize(width),Qt::KeepAspectRatio,Qt::SmoothTransformation);m_previewItem=new QGraphicsPixmapItem(snapshot,this);m_previewItem->setPos(12,31);bodyY=HostedPreviewBodyOffset(width);}
-        auto* body=new QGraphicsTextItem(this);m_body=body;body->setFont(bodyFont);body->setHtml(html);body->setDefaultTextColor(QColor(73,89,105));body->setTextWidth(width-24);body->setTextInteractionFlags(Qt::LinksAccessibleByMouse|Qt::LinksAccessibleByKeyboard);body->setOpenExternalLinks(false);body->setPos(12,bodyY);m_bodyY=bodyY;
+        qreal bodyY=pageIcon?HostedPreviewBodyOffset(width):std::max<qreal>(31,heading->pos().y()+heading->boundingRect().height()+2);if(!preview.isNull()){QPixmap snapshot=QPixmap::fromImage(preview).scaled(HostedPreviewSize(width),Qt::KeepAspectRatio,Qt::SmoothTransformation);m_previewItem=new QGraphicsPixmapItem(snapshot,this);m_previewItem->setPos(12,31);}
+        auto* body=new MapLinkTextItem(this);m_body=body;body->setFont(bodyFont);body->setHtml(html);body->setDefaultTextColor(QColor(73,89,105));body->setTextWidth(width-24);body->setTextInteractionFlags(Qt::LinksAccessibleByMouse|Qt::LinksAccessibleByKeyboard);body->setOpenExternalLinks(false);body->setPos(12,bodyY);m_bodyY=bodyY;
         QObject::connect(body,&QGraphicsTextItem::linkActivated,body,[](const QString& target){OpenMapLink(target);});
         UpdateBounds();
     }
@@ -1448,7 +1546,7 @@ public:
         m_title=title;m_html=html;m_fill=fill;m_edge=edge;m_onlineDot=g_newColoring.load()?-1:(online?1:0);m_pageIcon=false;setToolTip(title);setBrush(fill);setPen(QPen(edge,1.5));
         UpdateOsBadge(osName);
         QString dot=m_onlineDot<0?QString():QStringLiteral("<span style=\"color:%1\">●&nbsp;</span>").arg(online?QStringLiteral("#2ca05b"):QStringLiteral("#cd3e3e"));
-        m_heading->setHtml(dot+QStringLiteral("<b>%1</b>").arg(Html(ElideHeading(title,m_width-(m_osIconItem?52:24),m_heading->font()))));m_heading->setTextWidth(-1);m_heading->setPos(12,7);m_body->setHtml(html);m_bodyY=31;m_body->setPos(12,m_bodyY);UpdateBounds();
+        m_heading->setHtml(dot+QStringLiteral("<b>%1</b>").arg(Html(title)));m_heading->setTextWidth(m_width-(m_osIconItem?52:24));m_heading->setPos(12,7);m_body->setHtml(html);m_bodyY=std::max<qreal>(31,m_heading->pos().y()+m_heading->boundingRect().height()+2);m_body->setPos(12,m_bodyY);UpdateBounds();
     }
     void UpdateHostedPage(const QString& title,const QColor& fill,const QColor& edge,const QImage& preview,bool pageIcon) {
         m_title=title;m_fill=fill;m_edge=edge;m_pageIcon=pageIcon;setToolTip(title);setBrush(fill);setPen(QPen(edge,1.5));
@@ -1538,6 +1636,16 @@ HostedPageMetadata HostedPageMetadataFor(const QString& url) {
     HostedPageMetadata metadata;QString canonical=CanonicalUrlKey(url);if(canonical.isEmpty())return metadata;
     std::lock_guard<std::mutex> lock(g_dataMutex);auto found=g_hostedPageMetadata.find(canonical.toStdWString());if(found!=g_hostedPageMetadata.end())metadata=found->second;return metadata;
 }
+QVariantList ExternalHostedPageIcons(const Device& device) {
+    QVariantList icons;std::vector<QString> seenPages;std::vector<QImage> seenImages;
+    for(const auto& page:device.pages){QString redirected=PageRedirectUrl(page);QString url=redirected.isEmpty()?PageUrl(page):redirected;QString key=CanonicalUrlKey(url);if(key.isEmpty()||std::find(seenPages.begin(),seenPages.end(),key)!=seenPages.end())continue;seenPages.push_back(key);
+        HostedPageMetadata metadata=HostedPageMetadataFor(key);if(metadata.icon.isNull())continue;
+        QImage icon=metadata.icon.convertToFormat(QImage::Format_ARGB32_Premultiplied).scaled(18,18,Qt::KeepAspectRatio,Qt::SmoothTransformation);
+        if(std::find(seenImages.begin(),seenImages.end(),icon)!=seenImages.end())continue;
+        seenImages.push_back(icon);icons.push_back(QVariant::fromValue(icon));if(icons.size()>=2)break;
+    }
+    return icons;
+}
 QString ImageDataUrl(const QImage& image) {if(image.isNull())return QString();QByteArray bytes;QBuffer buffer(&bytes);if(!buffer.open(QIODevice::WriteOnly)||!image.save(&buffer,"PNG"))return QString();return QStringLiteral("data:image/png;base64,")+QString::fromLatin1(bytes.toBase64());}
 QImage DefaultPageIcon() {QImage image(16,16,QImage::Format_ARGB32_Premultiplied);image.fill(Qt::transparent);QPainter painter(&image);painter.setRenderHint(QPainter::Antialiasing,true);painter.setPen(QPen(QColor(48,151,82),1.4));painter.setBrush(QColor(228,246,233));painter.drawEllipse(QRectF(1,1,14,14));painter.drawEllipse(QRectF(5,1,6,14));painter.drawLine(QPointF(2,8),QPointF(14,8));return image;}
 void RefreshMap();
@@ -1555,7 +1663,14 @@ QString HostedPageHtml(const std::wstring& page) {
     QString redirect=PageRedirectUrl(page),url=redirect.isEmpty()?PageUrl(page):redirect,status=PageStatus(page),route=HostedPageDisplayRoute(page);
     return QStringLiteral("<a href=\"%1\">%2</a><br/><span>%3</span>").arg(Html(url),Html(route),Html(status));
 }
-QString HostedPageTitle(const std::wstring& page,const HostedPageMetadata& metadata,const QString& fallback=QStringLiteral("Hosted page")) {if(PageCode(page)!=200)return QString();QString title=Q(metadata.title).simplified();if(!title.isEmpty()&&IsGenericPageTitle(title.toStdWString()))title.clear();if(title.isEmpty()){QString redirect=PageRedirectUrl(page);QUrl url(redirect.isEmpty()?PageUrl(page):redirect);QString path=url.path();title=QStringLiteral("root")+(path==QStringLiteral("/")?QString():path);if(title==QStringLiteral("root"))title+=QLatin1Char('/');if(title.isEmpty())title=fallback;}if(title.size()>32)title=title.left(31)+QChar(0x2026);return title;}
+QString HostedPageTitle(const std::wstring& page,const HostedPageMetadata& metadata,const QString& fallback=QStringLiteral("Hosted page")) {if(PageCode(page)==404)return QString();QString title=PageCode(page)==200?Q(metadata.title).simplified():QString();if(title.isEmpty()){QString redirect=PageRedirectUrl(page);QUrl url(redirect.isEmpty()?PageUrl(page):redirect);QString path=url.path();title=QStringLiteral("root")+(path==QStringLiteral("/")?QString():path);if(title==QStringLiteral("root"))title+=QLatin1Char('/');if(title.isEmpty())title=fallback;}if(title.size()>32)title=title.left(31)+QChar(0x2026);return title;}
+void ShowExternalIconMenu(const QPoint& viewportPosition,int iconColumn) {
+    if(!g_resultsView||!g_servicesProxy||!g_resultsSortProxy)return;QModelIndex viewIndex=g_resultsView->indexAt(viewportPosition);if(!viewIndex.isValid()||viewIndex.column()!=iconColumn)return;QModelIndex source=g_resultsSortProxy->mapToSource(viewIndex);QString ip=g_servicesProxy->IpForRow(source.row());if(ip.isEmpty())return;
+    Device device;bool foundDevice=false;{std::lock_guard<std::mutex> lock(g_dataMutex);auto found=std::find_if(g_devices.begin(),g_devices.end(),[&](const Device& candidate){return Q(candidate.ip)==ip;});if(found!=g_devices.end()){device=*found;foundDevice=true;}}if(!foundDevice)return;
+    QMenu menu(g_resultsView);std::vector<QString> seenPages;std::vector<QImage> seenIcons;
+    for(const auto& page:device.pages){QString redirected=PageRedirectUrl(page),url=redirected.isEmpty()?PageUrl(page):redirected,key=CanonicalUrlKey(url);if(key.isEmpty()||std::find(seenPages.begin(),seenPages.end(),key)!=seenPages.end())continue;seenPages.push_back(key);HostedPageMetadata metadata=HostedPageMetadataFor(key);if(metadata.icon.isNull())continue;QImage icon=metadata.icon.convertToFormat(QImage::Format_ARGB32_Premultiplied).scaled(18,18,Qt::KeepAspectRatio,Qt::SmoothTransformation);if(std::find(seenIcons.begin(),seenIcons.end(),icon)!=seenIcons.end())continue;seenIcons.push_back(icon);QString title=HostedPageTitle(page,metadata);if(title.isEmpty())title=QStringLiteral("Hosted page");QAction* action=menu.addAction(QIcon(QPixmap::fromImage(icon)),QStringLiteral("Open: %1").arg(title));action->setData(url);if(seenIcons.size()>=2)break;}
+    if(menu.actions().isEmpty())menu.addAction(QStringLiteral("No hosted-page icons available"))->setEnabled(false);QAction* selected=menu.exec(g_resultsView->viewport()->mapToGlobal(viewportPosition));if(selected&&selected->isEnabled())OpenMapLink(selected->data().toString());
+}
 void TrackHostedPageCard(const QString& url,MapCardItem* card) {QString key=CanonicalUrlKey(url);if(!key.isEmpty()&&card)g_mapHostedPageCards[key.toStdWString()].push_back(card);}
 std::pair<QColor,QColor> DeviceCardColors(const Device& device) {
     if(g_newColoring.load())return device.online?std::make_pair(QColor(225,245,232),QColor(62,157,92)):std::make_pair(QColor(255,229,229),QColor(201,73,73));
@@ -1615,13 +1730,15 @@ void RefreshMap() {
     auto htmlLine=[](const QString& name,const QString& value){return QStringLiteral("<b>%1:</b> %2<br/>").arg(Html(name),Html(value));};
     QString routerHtml=htmlLine(QStringLiteral("IP"),Q(g_network.gatewayText));if(!routerVendor.empty())routerHtml+=htmlLine(QStringLiteral("Company"),Q(routerVendor));if(!routerModel.empty())routerHtml+=htmlLine(QStringLiteral("Model"),Q(routerModel));if(!routerLatency.empty())routerHtml+=htmlLine(QStringLiteral("Response time"),Q(routerLatency));
     if(!routerMac.empty())routerHtml+=htmlLine(QStringLiteral("MAC"),Q(routerMac));
+    std::wstring routerOs=DetectOperatingSystem(routerDevice);if(!routerOs.empty())routerHtml+=htmlLine(QStringLiteral("Operating system"),Q(routerOs));
     if(!routerMetadata.empty()){routerHtml+=QStringLiteral("<b>Router details:</b><br/>");for(const auto& entry:routerMetadata)routerHtml+=Html(Q(entry))+QStringLiteral("<br/>");}
-    if(!routerDevice.ports.empty())routerHtml+=htmlLine(QStringLiteral("Services"),Q(ServicesText(routerDevice)));
+    if(!routerDevice.ports.empty()){routerHtml+=QStringLiteral("<b>Services:</b> ");for(size_t i=0;i<routerDevice.ports.size();++i){if(i)routerHtml+=QStringLiteral(", ");unsigned short port=routerDevice.ports[i];QString label=Html(Q(ServiceLabel(port))),target=MapServiceTarget(routerDevice,port);routerHtml+=target.isEmpty()?label:QStringLiteral("<a href=\"%1\">%2</a>").arg(Html(target),label);}routerHtml+=QStringLiteral("<br/>");}
     const qreal routerWidth=std::min<qreal>(360,canvasWidth-40),routerX=(canvasWidth-routerWidth)/2;
     qreal routerY=24;
     MapCardItem* localCard=nullptr;
     if(hasLocal){qreal localWidth=std::min<qreal>(320,canvasWidth-60),localX=(canvasWidth-localWidth)/2;auto localColors=DeviceCardColors(localDevice);QString localTitle=Q(DisplayDeviceName(localDevice));localCard=AddMapCard(QStringLiteral("device:%1").arg(Q(localDevice.ip)),localX,routerY,localWidth,localTitle,DeviceHtml(localDevice),localColors.first,localColors.second,1,true,false,QImage(),false,Q(DetectOperatingSystem(localDevice)));g_mapDeviceCards.emplace(localDevice.ip,localCard);g_mapDeviceCardOrder.push_back(localDevice.ip);routerY+=localCard->CardHeight()+24;}
-    auto* router=AddMapCard(QStringLiteral("router:%1").arg(Q(g_network.gatewayText)),routerX,routerY,routerWidth,QStringLiteral("Router / gateway"),routerHtml,QColor(237,244,251),QColor(85,125,164),1);
+    QString routerTitle=IsFallbackName(routerDevice.name,routerDevice.ip)?QStringLiteral("Router / gateway"):Q(routerDevice.name)+QStringLiteral(" — Router");
+    auto* router=AddMapCard(QStringLiteral("router:%1").arg(Q(g_network.gatewayText)),routerX,routerY,routerWidth,routerTitle,routerHtml,QColor(237,244,251),QColor(85,125,164),1,true,false,QImage(),false,Q(routerOs));
     g_mapRouterCard=router;
     if(localCard)ConnectMapCards(router,localCard);
     qreal nextY=routerY+router->CardHeight()+18;
@@ -1662,6 +1779,7 @@ void RefreshMap() {
     if(!g_routerInfo)return;std::wstring gateway,vendor,model,response,mac;std::vector<std::wstring> pages,metadata;
     {std::lock_guard<std::mutex> lock(g_dataMutex);gateway=g_network.gatewayText;vendor=g_routerVendor;model=g_routerModel;response=g_routerResponseTime;mac=g_routerMac;pages=g_routerPages;metadata=g_routerMetadata;}
     QString html=QStringLiteral("<h3>Router details</h3><b>Gateway:</b> %1<br/>").arg(Html(Q(gateway)));
+    {std::lock_guard<std::mutex> lock(g_dataMutex);for(const auto& device:g_devices)if(device.ip==gateway&&!IsFallbackName(device.name,device.ip)){html+=QStringLiteral("<b>Name:</b> %1<br/>").arg(Html(Q(device.name)));break;}}
     if(!vendor.empty())html+=QStringLiteral("<b>Company:</b> %1<br/>").arg(Html(Q(vendor)));if(!model.empty())html+=QStringLiteral("<b>Model:</b> %1<br/>").arg(Html(Q(model)));if(!response.empty())html+=QStringLiteral("<b>Response time:</b> %1<br/>").arg(Html(Q(response)));
     if(!mac.empty())html+=QStringLiteral("<b>MAC:</b> %1<br/>").arg(Html(Q(mac)));
     if(!metadata.empty()){html+=QStringLiteral("<br/><b>Additional metadata</b><br/>");for(const auto& item:metadata)html+=Html(Q(item))+QStringLiteral("<br/>");}
@@ -1677,7 +1795,8 @@ void RefreshMap() {
 }
 
 
-std::wstring HttpGet(const std::wstring& host, INTERNET_PORT port, const std::wstring& path, bool secure, DWORD timeoutMs = 1800,std::wstring* finalUrlOut=nullptr) {
+std::wstring HttpGet(const std::wstring& host, INTERNET_PORT port, const std::wstring& path, bool secure, DWORD timeoutMs = 1800,std::wstring* finalUrlOut=nullptr,bool* timedOutOut=nullptr) {
+    const ULONGLONG startedAt=GetTickCount64();if(timedOutOut)*timedOutOut=false;
     HINTERNET session=WinHttpOpen(L"Advanced IP Scanner insights/1.0",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                   WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0);
     if(!session)return L"";
@@ -1691,7 +1810,7 @@ std::wstring HttpGet(const std::wstring& host, INTERNET_PORT port, const std::ws
         if(WinHttpQueryHeaders(request,WINHTTP_QUERY_STATUS_CODE,WINHTTP_HEADER_NAME_BY_INDEX,status,&bytes,WINHTTP_NO_HEADER_INDEX))body=status;
         if(finalUrlOut){DWORD urlBytes=0;WinHttpQueryOption(request,WINHTTP_OPTION_URL,nullptr,&urlBytes);if(GetLastError()==ERROR_INSUFFICIENT_BUFFER&&urlBytes>=sizeof(wchar_t)){std::vector<wchar_t> buffer((urlBytes/sizeof(wchar_t))+1);DWORD supplied=urlBytes;if(WinHttpQueryOption(request,WINHTTP_OPTION_URL,buffer.data(),&supplied))*finalUrlOut=Trim(buffer.data());}}
     }
-    if(request)WinHttpCloseHandle(request);if(connection)WinHttpCloseHandle(connection);WinHttpCloseHandle(session);return body;
+    if(request)WinHttpCloseHandle(request);if(connection)WinHttpCloseHandle(connection);WinHttpCloseHandle(session);ULONGLONG elapsed=GetTickCount64()-startedAt;bool timedOut=timeoutMs&&elapsed+25>=(ULONGLONG)timeoutMs;if(timedOut)body.clear();if(timedOutOut)*timedOutOut=timedOut;return body;
 }
 std::wstring DevicePageUrl(const std::wstring& host,unsigned short port,const std::wstring& path,bool secure) {
     std::wstring url=secure?L"https://":L"http://";url+=host;
@@ -1738,16 +1857,21 @@ std::wstring ClientRedirectFromHtml(const std::wstring& baseUrl,const std::wstri
 void InspectDeviceDetails(Device& device) {
     if(!device.online)return;
     struct WebPort { unsigned short port; bool secure; int rootCode=0; };
-    struct WebProbeResult { std::wstring status,finalUrl,clientUrl; };
-    const std::array<WebPort,13> possible={{{80,false},{81,false},{443,true},{3000,false},{5000,false},{5001,true},{8000,false},{8008,false},{8080,false},{8081,false},{8443,true},{8888,false},{9090,false}}};
-    std::vector<WebPort> candidates;if(g_hostedPageScan.load())for(const auto& item:possible)if(HasPort(device,item.port))candidates.push_back(item);
-    std::vector<std::future<WebProbeResult>> rootChecks;for(const auto& item:candidates)rootChecks.push_back(std::async(std::launch::async,[host=device.ip,item](){WebProbeResult result;result.status=HttpGet(host,item.port,L"/",item.secure,650,&result.finalUrl);if(_wtoi(result.status.c_str())==200){std::wstring url=DevicePageUrl(host,item.port,L"/",item.secure),bodyUrl;std::wstring body=HttpGetBody(result.finalUrl.empty()?url:result.finalUrl,900,&bodyUrl);result.clientUrl=ClientRedirectFromHtml(bodyUrl.empty()?url:bodyUrl,body);}return result;}));
+    struct WebProbeResult { std::wstring status,finalUrl,clientUrl;bool timedOut=false; };
+    std::vector<WebPort> candidates;
+    if(g_hostedPageScan.load()){
+        const std::array<std::pair<unsigned short,bool>,13> common={{{80,false},{81,false},{443,true},{3000,false},{5000,false},{5001,true},{8000,false},{8008,false},{8080,false},{8081,false},{8443,true},{8888,false},{9090,false}}};
+        std::map<unsigned short,WebPort> byPort;for(const auto& item:common)if(HasPort(device,item.first))byPort[item.first]=WebPort{item.first,item.second,0};
+        for(unsigned short port:device.ports){QString label=Q(ServiceLabel(port)).toLower(),target=MapServiceTarget(device,port);QUrl targetUrl(target);QString scheme=targetUrl.scheme().toLower();bool webTarget=scheme==QStringLiteral("http")||scheme==QStringLiteral("https");if(!webTarget&&!label.contains(QStringLiteral("http"))&&!label.contains(QStringLiteral("web")))continue;bool secure=scheme==QStringLiteral("https")||port==443||port==5001||port==5986||port==8443;byPort[port]=WebPort{port,secure,0};}
+        for(const auto& item:byPort)candidates.push_back(item.second);
+    }
+    std::vector<std::future<WebProbeResult>> rootChecks;for(const auto& item:candidates)rootChecks.push_back(std::async(std::launch::async,[host=device.ip,item](){WebProbeResult result;result.status=HttpGet(host,item.port,L"/",item.secure,5000,&result.finalUrl,&result.timedOut);if(_wtoi(result.status.c_str())==200){std::wstring url=DevicePageUrl(host,item.port,L"/",item.secure),bodyUrl;std::wstring body=HttpGetBody(result.finalUrl.empty()?url:result.finalUrl,900,&bodyUrl);result.clientUrl=ClientRedirectFromHtml(bodyUrl.empty()?url:bodyUrl,body);}return result;}));
     std::vector<WebPort> responding;
-    for(size_t i=0;i<rootChecks.size();++i){try{WebProbeResult result=rootChecks[i].get();int code=_wtoi(result.status.c_str());candidates[i].rootCode=code;std::wstring page=DevicePageUrl(device.ip,candidates[i].port,L"/",candidates[i].secure);if(HttpPageAvailable(result.status)&&code!=404)device.pages.push_back(HttpPageRecord(page,result.status,result.clientUrl.empty()?result.finalUrl:result.clientUrl));if((code>=200&&code<400)||code==404)responding.push_back(candidates[i]);}catch(...){}}
+    for(size_t i=0;i<rootChecks.size();++i){try{WebProbeResult result=rootChecks[i].get();int code=_wtoi(result.status.c_str());candidates[i].rootCode=code;std::wstring page=DevicePageUrl(device.ip,candidates[i].port,L"/",candidates[i].secure);if(result.timedOut)device.pages.push_back(HttpTimeoutPageRecord(page));else if(!result.status.empty()&&code!=404)device.pages.push_back(HttpPageRecord(page,result.status,result.clientUrl.empty()?result.finalUrl:result.clientUrl));if((code>=200&&code<400)||code==404)responding.push_back(candidates[i]);}catch(...){}}
     const std::array<const wchar_t*,3> paths={L"/login",L"/login.html",L"/index.html"};
     std::vector<std::future<WebProbeResult>> pageChecks;std::vector<std::wstring> pageUrls;
-    for(const auto& item:responding)for(const auto* path:paths){if(item.rootCode==200&&wcscmp(path,L"/index.html")==0)continue;std::wstring route=path;pageUrls.push_back(DevicePageUrl(device.ip,item.port,route,item.secure));pageChecks.push_back(std::async(std::launch::async,[host=device.ip,item,route](){WebProbeResult result;result.status=HttpGet(host,item.port,route,item.secure,650,&result.finalUrl);if(_wtoi(result.status.c_str())==200){std::wstring url=DevicePageUrl(host,item.port,route,item.secure),bodyUrl;std::wstring body=HttpGetBody(result.finalUrl.empty()?url:result.finalUrl,900,&bodyUrl);result.clientUrl=ClientRedirectFromHtml(bodyUrl.empty()?url:bodyUrl,body);}return result;}));}
-    for(size_t i=0;i<pageChecks.size();++i){try{WebProbeResult result=pageChecks[i].get();if(HttpPageAvailable(result.status)&&_wtoi(result.status.c_str())!=404)device.pages.push_back(HttpPageRecord(pageUrls[i],result.status,result.clientUrl.empty()?result.finalUrl:result.clientUrl));}catch(...){}}
+    for(const auto& item:responding)for(const auto* path:paths){if(item.rootCode==200&&wcscmp(path,L"/index.html")==0)continue;std::wstring route=path;pageUrls.push_back(DevicePageUrl(device.ip,item.port,route,item.secure));pageChecks.push_back(std::async(std::launch::async,[host=device.ip,item,route](){WebProbeResult result;result.status=HttpGet(host,item.port,route,item.secure,5000,&result.finalUrl,&result.timedOut);if(_wtoi(result.status.c_str())==200){std::wstring url=DevicePageUrl(host,item.port,route,item.secure),bodyUrl;std::wstring body=HttpGetBody(result.finalUrl.empty()?url:result.finalUrl,900,&bodyUrl);result.clientUrl=ClientRedirectFromHtml(bodyUrl.empty()?url:bodyUrl,body);}return result;}));}
+    for(size_t i=0;i<pageChecks.size();++i){try{WebProbeResult result=pageChecks[i].get();if(result.timedOut)device.pages.push_back(HttpTimeoutPageRecord(pageUrls[i]));else if(!result.status.empty()&&_wtoi(result.status.c_str())!=404)device.pages.push_back(HttpPageRecord(pageUrls[i],result.status,result.clientUrl.empty()?result.finalUrl:result.clientUrl));}catch(...){}}
     if(g_printerMetadataScan.load()&&HasPort(device,631)){IppDetails ipp=QueryIppPrinter(device.ip);if(IsFallbackName(device.name,device.ip)&&!ipp.name.empty())device.name=ipp.name;device.printerInfo=ipp.details;}
     if(g_sharedFolderScan.load()&&(HasPort(device,445)||HasPort(device,139))){
         std::wstring server=L"\\\\"+device.ip;LPCWSTR serverName=server.c_str();if(device.ip==g_network.localText){server=L"\\\\localhost";serverName=nullptr;}DWORD resume=0;
@@ -1796,6 +1920,7 @@ std::wstring HttpGetBody(const std::wstring& url,DWORD timeoutMs,std::wstring* f
     HINTERNET session=WinHttpOpen(L"Advanced IP Scanner insights/1.0",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0);
     if(!session)return L"";WinHttpSetTimeouts(session,(int)timeoutMs,(int)timeoutMs,(int)timeoutMs,(int)timeoutMs);HINTERNET connection=WinHttpConnect(session,hostText.c_str(),port,0);
     HINTERNET request=connection?WinHttpOpenRequest(connection,L"GET",pathText.c_str(),nullptr,WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT_TYPES,secure?WINHTTP_FLAG_SECURE:0):nullptr;
+    if(request){DWORD decompression=WINHTTP_DECOMPRESSION_FLAG_GZIP|WINHTTP_DECOMPRESSION_FLAG_DEFLATE;WinHttpSetOption(request,WINHTTP_OPTION_DECOMPRESSION,&decompression,sizeof(decompression));}
     std::string body;
     if(request&&WinHttpSendRequest(request,WINHTTP_NO_ADDITIONAL_HEADERS,0,WINHTTP_NO_REQUEST_DATA,0,0,0)&&WinHttpReceiveResponse(request,nullptr)){
         if(finalUrlOut){DWORD bytes=0;WinHttpQueryOption(request,WINHTTP_OPTION_URL,nullptr,&bytes);if(GetLastError()==ERROR_INSUFFICIENT_BUFFER&&bytes){std::wstring effective(bytes/sizeof(wchar_t),L'\0');if(WinHttpQueryOption(request,WINHTTP_OPTION_URL,&effective[0],&bytes)){if(!effective.empty()&&effective.back()==L'\0')effective.pop_back();*finalUrlOut=std::move(effective);}}}
@@ -1875,11 +2000,31 @@ std::vector<unsigned char> HttpGetBytes(const std::wstring& url) {
     URL_COMPONENTSW parts{};parts.dwStructSize=sizeof(parts);wchar_t host[256]{},path[2048]{};parts.lpszHostName=host;parts.dwHostNameLength=_countof(host);parts.lpszUrlPath=path;parts.dwUrlPathLength=_countof(path);
     if(!WinHttpCrackUrl(url.c_str(),(DWORD)url.size(),0,&parts))return {};std::wstring hostText(host,parts.dwHostNameLength),pathText(path,parts.dwUrlPathLength);if(pathText.empty())pathText=L"/";if(parts.dwExtraInfoLength&&parts.lpszExtraInfo)pathText.append(parts.lpszExtraInfo,parts.dwExtraInfoLength);
     HINTERNET session=WinHttpOpen(L"Advanced IP Scanner insights/1.0",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0);if(!session)return {};WinHttpSetTimeouts(session,1200,1200,1200,1200);
-    HINTERNET connection=WinHttpConnect(session,hostText.c_str(),parts.nPort,0);HINTERNET request=connection?WinHttpOpenRequest(connection,L"GET",pathText.c_str(),nullptr,WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT_TYPES,parts.nScheme==INTERNET_SCHEME_HTTPS?WINHTTP_FLAG_SECURE:0):nullptr;
+    HINTERNET connection=WinHttpConnect(session,hostText.c_str(),parts.nPort,0);HINTERNET request=connection?WinHttpOpenRequest(connection,L"GET",pathText.c_str(),nullptr,WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT_TYPES,parts.nScheme==INTERNET_SCHEME_HTTPS?WINHTTP_FLAG_SECURE:0):nullptr;if(request){DWORD decompression=WINHTTP_DECOMPRESSION_FLAG_GZIP|WINHTTP_DECOMPRESSION_FLAG_DEFLATE;WinHttpSetOption(request,WINHTTP_OPTION_DECOMPRESSION,&decompression,sizeof(decompression));}
     std::vector<unsigned char> bytes;if(request&&WinHttpSendRequest(request,WINHTTP_NO_ADDITIONAL_HEADERS,0,WINHTTP_NO_REQUEST_DATA,0,0,0)&&WinHttpReceiveResponse(request,nullptr)){
         DWORD available=0;while(bytes.size()<512*1024&&WinHttpQueryDataAvailable(request,&available)&&available){DWORD chunk=(DWORD)std::min<size_t>(available,512*1024-bytes.size());size_t old=bytes.size();bytes.resize(old+chunk);DWORD read=0;if(!WinHttpReadData(request,bytes.data()+old,chunk,&read)){bytes.resize(old);break;}bytes.resize(old+read);}
     }
     if(request)WinHttpCloseHandle(request);if(connection)WinHttpCloseHandle(connection);WinHttpCloseHandle(session);return bytes;
+}
+QImage DecodeFaviconBytes(const std::vector<unsigned char>& bytes) {
+    QImage image;if(bytes.empty()||bytes.size()>4*1024*1024)return image;
+    if(image.loadFromData(bytes.data(),(int)bytes.size()))return image;
+    HRESULT apartment=CoInitializeEx(nullptr,COINIT_MULTITHREADED);bool uninitialize=SUCCEEDED(apartment);
+    if(FAILED(apartment)&&apartment!=RPC_E_CHANGED_MODE)return image;
+    IWICImagingFactory* factory=nullptr;IWICStream* stream=nullptr;IWICBitmapDecoder* decoder=nullptr;IWICBitmapFrameDecode* selectedFrame=nullptr;IWICFormatConverter* converter=nullptr;
+    HRESULT result=CoCreateInstance(CLSID_WICImagingFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory));
+    if(SUCCEEDED(result))result=factory->CreateStream(&stream);
+    if(SUCCEEDED(result))result=stream->InitializeFromMemory(const_cast<BYTE*>(bytes.data()),(DWORD)bytes.size());
+    if(SUCCEEDED(result))result=factory->CreateDecoderFromStream(stream,nullptr,WICDecodeMetadataCacheOnLoad,&decoder);
+    UINT frameCount=0;if(SUCCEEDED(result))result=decoder->GetFrameCount(&frameCount);
+    UINT selectedWidth=0,selectedHeight=0;
+    if(SUCCEEDED(result))for(UINT i=0;i<frameCount;++i){IWICBitmapFrameDecode* frame=nullptr;if(FAILED(decoder->GetFrame(i,&frame))||!frame)continue;UINT width=0,height=0;
+        if(SUCCEEDED(frame->GetSize(&width,&height))&&width&&height&&width<=4096&&height<=4096&&(uint64_t)width*height>(uint64_t)selectedWidth*selectedHeight){if(selectedFrame)selectedFrame->Release();selectedFrame=frame;selectedWidth=width;selectedHeight=height;frame=nullptr;}if(frame)frame->Release();}
+    if(SUCCEEDED(result)&&selectedFrame)result=factory->CreateFormatConverter(&converter);
+    if(SUCCEEDED(result)&&converter)result=converter->Initialize(selectedFrame,GUID_WICPixelFormat32bppBGRA,WICBitmapDitherTypeNone,nullptr,0,WICBitmapPaletteTypeCustom);
+    if(SUCCEEDED(result)&&converter){image=QImage((int)selectedWidth,(int)selectedHeight,QImage::Format_ARGB32);if(image.isNull())result=E_OUTOFMEMORY;else result=converter->CopyPixels(nullptr,(UINT)image.bytesPerLine(),(UINT)(image.bytesPerLine()*image.height()),image.bits());}
+    if(converter)converter->Release();if(selectedFrame)selectedFrame->Release();if(decoder)decoder->Release();if(stream)stream->Release();if(factory)factory->Release();if(uninitialize)CoUninitialize();
+    if(FAILED(result))return QImage();return image;
 }
 std::wstring FaviconUrl(const std::wstring& url,const std::wstring& html) {
     QString markup=Q(html);QRegularExpression tagExpression(QStringLiteral("<link\\b[^>]*>"),QRegularExpression::CaseInsensitiveOption);
@@ -1890,9 +2035,13 @@ QImage FetchFavicon(const std::wstring& url,const std::wstring& html) {
     std::vector<std::wstring> candidates;std::wstring primary=FaviconUrl(url,html);if(!primary.empty())candidates.push_back(primary);
     QUrl base(Q(url));base.setQuery(QString());base.setFragment(QString());const QStringList fallbacks={QStringLiteral("/favicon.ico"),QStringLiteral("/favicon.png"),QStringLiteral("/apple-touch-icon.png")};
     for(const QString& path:fallbacks){QUrl candidate=base;candidate.setPath(path);std::wstring value=candidate.toString(QUrl::FullyEncoded).toStdWString();if(std::find(candidates.begin(),candidates.end(),value)==candidates.end())candidates.push_back(std::move(value));}
-    for(const auto& candidate:candidates){auto bytes=HttpGetBytes(candidate);QImage icon;if(!bytes.empty()&&icon.loadFromData(bytes.data(),(int)bytes.size()))return icon;}
+    for(const auto& candidate:candidates){auto bytes=HttpGetBytes(candidate);QImage icon=DecodeFaviconBytes(bytes);if(!icon.isNull())return icon;}
     return QImage();
 }
+struct InvisibleRenderCountGuard {
+    InvisibleRenderCountGuard(){++g_invisibleWindowsOpen;}
+    ~InvisibleRenderCountGuard(){--g_invisibleWindowsOpen;}
+};
 QImage CaptureHostedPageImage(const std::wstring& url,const std::wstring& html,std::wstring& browserTitle,QImage& favicon) {
     const std::wstring edge=EdgeExecutable();if(edge.empty()){Sleep(5000);favicon=FetchFavicon(url,html);return RenderHtmlFallback(html);}
     QTemporaryDir temporary;if(!temporary.isValid()){Sleep(5000);favicon=FetchFavicon(url,html);return RenderHtmlFallback(html);}
@@ -1903,7 +2052,7 @@ QImage CaptureHostedPageImage(const std::wstring& url,const std::wstring& html,s
     SECURITY_ATTRIBUTES security{};security.nLength=sizeof(security);security.bInheritHandle=TRUE;HANDLE domRead=nullptr,domWrite=nullptr;
     if(!CreatePipe(&domRead,&domWrite,&security,0)){Sleep(5000);favicon=FetchFavicon(url,html);browserTitle=XmlTag(html,L"title");return RenderHtmlFallback(html);}SetHandleInformation(domRead,HANDLE_FLAG_INHERIT,0);
     std::vector<wchar_t> mutableCommand(command.begin(),command.end());mutableCommand.push_back(0);STARTUPINFOW startup{};startup.cb=sizeof(startup);startup.dwFlags=STARTF_USESHOWWINDOW|STARTF_USESTDHANDLES;startup.wShowWindow=SW_HIDE;startup.hStdInput=GetStdHandle(STD_INPUT_HANDLE);startup.hStdOutput=domWrite;startup.hStdError=GetStdHandle(STD_ERROR_HANDLE);PROCESS_INFORMATION process{};
-    if(!CreateProcessW(edge.c_str(),mutableCommand.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW,nullptr,folder.c_str(),&startup,&process)){CloseHandle(domRead);CloseHandle(domWrite);Sleep(5000);favicon=FetchFavicon(url,html);browserTitle=XmlTag(html,L"title");return RenderHtmlFallback(html);}CloseHandle(domWrite);domWrite=nullptr;
+    if(!CreateProcessW(edge.c_str(),mutableCommand.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW,nullptr,folder.c_str(),&startup,&process)){CloseHandle(domRead);CloseHandle(domWrite);Sleep(5000);favicon=FetchFavicon(url,html);browserTitle=XmlTag(html,L"title");return RenderHtmlFallback(html);}InvisibleRenderCountGuard invisibleRender;CloseHandle(domWrite);domWrite=nullptr;
     QImage preview;std::string domMarkup;ULONGLONG deadline=GetTickCount64()+15000;
     while(GetTickCount64()<deadline){DWORD available=0;if(PeekNamedPipe(domRead,nullptr,0,nullptr,&available,nullptr)&&available){char chunk[8192];DWORD read=0;DWORD amount=std::min<DWORD>(available,(DWORD)sizeof(chunk));if(ReadFile(domRead,chunk,amount,&read,nullptr)&&read){if(domMarkup.size()<2*1024*1024)domMarkup.append(chunk,chunk+std::min<DWORD>(read,(DWORD)(2*1024*1024-domMarkup.size())));}}
         QImage capture;if(preview.isNull()&&capture.load(QString::fromStdWString(imagePath))&&!capture.isNull())preview=std::move(capture);
@@ -1917,7 +2066,7 @@ QImage CaptureHostedPageImage(const std::wstring& url,const std::wstring& html,s
 }
 void CaptureHostedPage(const std::wstring& url) {
     std::wstring effectiveUrl;std::wstring html=HttpGetBody(url,1800,&effectiveUrl),title=XmlTag(html,L"title"),renderedTitle;const std::wstring& previewUrl=effectiveUrl.empty()?url:effectiveUrl;QImage favicon;QImage preview=CaptureHostedPageImage(previewUrl,html,renderedTitle,favicon);QString canonical=CanonicalUrlKey(Q(url));if(canonical.isEmpty())return;
-    renderedTitle=Trim(renderedTitle);if(!renderedTitle.empty()&&!IsGenericPageTitle(renderedTitle))title=renderedTitle;
+    renderedTitle=Trim(renderedTitle);if(!renderedTitle.empty()&&(title.empty()||IsGenericPageTitle(title)||!IsGenericPageTitle(renderedTitle)))title=renderedTitle;
     QUrl pageUrl(Q(url));bool routerRoot=pageUrl.host()==Q(g_network.gatewayText)&&pageUrl.path().isEmpty()||pageUrl.host()==Q(g_network.gatewayText)&&pageUrl.path()==QStringLiteral("/");
     {std::lock_guard<std::mutex> lock(g_dataMutex);auto& metadata=g_hostedPageMetadata[canonical.toStdWString()];metadata.title=Trim(title);metadata.preview=preview;metadata.icon=favicon;metadata.queued=false;
         if(routerRoot&&!title.empty()&&!IsGenericPageTitle(title)){if(g_routerModel.empty())g_routerModel=Trim(title);std::wstring detail=L"Hosted page title: "+Trim(title);if(std::find(g_routerMetadata.begin(),g_routerMetadata.end(),detail)==g_routerMetadata.end())g_routerMetadata.push_back(std::move(detail));}}
@@ -1940,7 +2089,7 @@ std::vector<Device> DiscoverUpnpDevices() {
     sockaddr_in multicast{};multicast.sin_family=AF_INET;multicast.sin_port=htons(1900);InetPtonW(AF_INET,L"239.255.255.250",&multicast.sin_addr);
     const char request[]="M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: ssdp:all\r\n\r\n";
     sendto(socketHandle,request,(int)sizeof(request)-1,0,reinterpret_cast<sockaddr*>(&multicast),sizeof(multicast));
-    const ULONGLONG deadline=GetTickCount64()+2400;
+    const ULONGLONG deadline=GetTickCount64()+1800;
     for(;;) {
         ULONGLONG now=GetTickCount64();if(now>=deadline)break;ULONGLONG remaining=deadline-now;
         fd_set readable;FD_ZERO(&readable);FD_SET(socketHandle,&readable);timeval timeout{(long)(remaining/1000),(long)((remaining%1000)*1000)};
@@ -1954,9 +2103,9 @@ std::vector<Device> DiscoverUpnpDevices() {
     }
     closesocket(socketHandle);if(locations.empty())return {};
     std::vector<std::pair<std::wstring,std::wstring>> pending(locations.begin(),locations.end());std::vector<Device> results(pending.size());
-    std::atomic<size_t> next{0};unsigned count=(unsigned)std::min<size_t>(8,pending.size());std::vector<std::thread> workers;workers.reserve(count);
+    std::atomic<size_t> next{0};unsigned count=(unsigned)std::min<size_t>(32,pending.size());std::vector<std::thread> workers;workers.reserve(count);
     for(unsigned worker=0;worker<count;++worker)workers.emplace_back([&](){
-        for(;;){size_t index=next.fetch_add(1);if(index>=pending.size())break;const auto& entry=pending[index];std::wstring xml=HttpGetBody(entry.second);if(xml.empty())continue;
+        for(;;){size_t index=next.fetch_add(1);if(index>=pending.size())break;const auto& entry=pending[index];std::wstring xml=HttpGetBody(entry.second,800);if(xml.empty())continue;
             Device device;device.ip=entry.first;device.online=true;device.name=XmlTag(xml,L"friendlyName");device.vendor=XmlTag(xml,L"manufacturer");device.type=XmlTag(xml,L"deviceType");
             if(device.name.empty()&&device.vendor.empty()&&device.type.empty())continue;
             results[index]=std::move(device);
@@ -1976,7 +2125,7 @@ std::vector<Device> DiscoverMdnsDevices() {
         if(request.empty())continue;request.push_back(0);request.push_back(0);request.push_back(12);request.push_back(0x80);request.push_back(1);
         sendto(socketHandle,reinterpret_cast<const char*>(request.data()),(int)request.size(),0,reinterpret_cast<sockaddr*>(&multicast),sizeof(multicast));
     }
-    std::map<std::wstring,Device> devices;const ULONGLONG deadline=GetTickCount64()+1900;
+    std::map<std::wstring,Device> devices;const ULONGLONG deadline=GetTickCount64()+1500;
     for(;;){
         ULONGLONG now=GetTickCount64();if(now>=deadline)break;ULONGLONG remaining=deadline-now;fd_set readable;FD_ZERO(&readable);FD_SET(socketHandle,&readable);timeval timeout{(long)(remaining/1000),(long)((remaining%1000)*1000)};
         if(select(0,&readable,nullptr,nullptr,&timeout)<=0)break;
@@ -2018,7 +2167,7 @@ std::vector<Device> DiscoverWsdDevices() {
     std::wstring id=L"urn:uuid:"+std::to_wstring(GetTickCount64())+L"-aips";
     std::wstring probe=L"<?xml version=\"1.0\" encoding=\"UTF-8\"?><e:Envelope xmlns:e=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:w=\"http://schemas.xmlsoap.org/ws/2004/08/addressing\" xmlns:d=\"http://schemas.xmlsoap.org/ws/2005/04/discovery\" xmlns:wsdp=\"http://schemas.xmlsoap.org/ws/2006/02/devprof\"><e:Header><w:MessageID>"+id+L"</w:MessageID><w:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</w:To><w:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</w:Action></e:Header><e:Body><d:Probe><d:Types>wsdp:Device</d:Types></d:Probe></e:Body></e:Envelope>";
     std::string bytes=WideToUtf8(probe);sendto(socketHandle,bytes.data(),(int)bytes.size(),0,reinterpret_cast<sockaddr*>(&multicast),sizeof(multicast));
-    const ULONGLONG deadline=GetTickCount64()+2200;std::map<std::wstring,Device> devices;
+    const ULONGLONG deadline=GetTickCount64()+1700;std::map<std::wstring,Device> devices;
     while(GetTickCount64()<deadline){ULONGLONG remaining=deadline-GetTickCount64();fd_set readable;FD_ZERO(&readable);FD_SET(socketHandle,&readable);timeval timeout{(long)(remaining/1000),(long)((remaining%1000)*1000)};if(select(0,&readable,nullptr,nullptr,&timeout)<=0)break;
         unsigned char response[16384]{};sockaddr_in source{};int sourceLength=sizeof(source);int received=recvfrom(socketHandle,reinterpret_cast<char*>(response),sizeof(response)-1,0,reinterpret_cast<sockaddr*>(&source),&sourceLength);if(received<=0)continue;
         std::wstring xml=Utf8ToWide(std::string((const char*)response,(size_t)received));std::wstring ip=IpToString(source.sin_addr);if(ip.empty())continue;
@@ -2057,9 +2206,12 @@ void CheckRouter() {
     if(!g_routerMetadataScan.load()){
         std::lock_guard<std::mutex> lock(g_dataMutex);g_routerVendor=vendor;g_routerModel.clear();g_routerPages.clear();g_routerResponseTime=responseTime;g_routerMac=macText;g_routerMetadata.clear();g_routerCheckStatus=L"Gateway response measured. Router metadata scanning is disabled in Settings.";return;
     }
+    std::wstring routerName;{std::lock_guard<std::mutex> lock(g_dataMutex);for(const auto& device:g_devices)if(device.ip==gateway&&!IsFallbackName(device.name,device.ip)){routerName=device.name;break;}}
+    if(routerName.empty()&&g_hostnameDiscovery.load())routerName=ResolveDeviceName(g_network.gateway,{},false);
     std::wstring descriptionUrl=SsdpLocation(g_network.gateway);
     if(!descriptionUrl.empty()){
-        std::wstring xml=HttpGetBody(descriptionUrl);
+        std::wstring xml=HttpGetBody(descriptionUrl,1800);
+        std::wstring friendlyName=XmlTag(xml,L"friendlyName");if(!friendlyName.empty())routerName=friendlyName;
         const std::array<std::pair<const wchar_t*,const wchar_t*>,10> tags={{{L"Manufacturer",L"manufacturer"},{L"Manufacturer URL",L"manufacturerURL"},{L"Model name",L"modelName"},{L"Model number",L"modelNumber"},{L"Model description",L"modelDescription"},{L"Serial number",L"serialNumber"},{L"Device type",L"deviceType"},{L"Friendly name",L"friendlyName"},{L"Presentation page",L"presentationURL"},{L"UPnP identity",L"UDN"}}};
         for(const auto& tag:tags){std::wstring value=XmlTag(xml,tag.second);if(!value.empty())metadata.push_back(std::wstring(tag.first)+L": "+value);}
         std::wstring manufacturer=XmlTag(xml,L"manufacturer");
@@ -2068,16 +2220,16 @@ void CheckRouter() {
     }
     struct RouterWebPort{INTERNET_PORT port;bool secure;int rootCode=0;};
     const std::array<RouterWebPort,4> candidates={{{80,false},{443,true},{8080,false},{8443,true}}};
-    struct RouterWebResult{std::wstring status,finalUrl;};
+    struct RouterWebResult{std::wstring status,finalUrl;bool timedOut=false;};
     std::array<std::future<RouterWebResult>,4> rootChecks;
-    for(size_t i=0;i<candidates.size();++i){auto candidate=candidates[i];rootChecks[i]=std::async(std::launch::async,[gateway,candidate](){RouterWebResult result;result.status=HttpGet(gateway,candidate.port,L"/",candidate.secure,700,&result.finalUrl);return result;});}
+    for(size_t i=0;i<candidates.size();++i){auto candidate=candidates[i];rootChecks[i]=std::async(std::launch::async,[gateway,candidate](){RouterWebResult result;result.status=HttpGet(gateway,candidate.port,L"/",candidate.secure,5000,&result.finalUrl,&result.timedOut);return result;});}
     std::vector<RouterWebPort> responding;bool plainHttpAvailable=false;
     for(size_t i=0;i<candidates.size();++i){
         auto candidate=candidates[i];RouterWebResult result;try{result=rootChecks[i].get();}catch(...){}std::wstring status=result.status;
         std::wstring url=(candidate.secure?L"https://":L"http://")+gateway+L":"+std::to_wstring(candidate.port)+L"/";
         candidate.rootCode=_wtoi(status.c_str());
         std::wstring pageBody,bodyFinalUrl;if(!status.empty()&&candidate.rootCode!=404)pageBody=HttpGetBody(url,900,&bodyFinalUrl);
-        if(HttpPageAvailable(status)&&candidate.rootCode!=404){std::wstring clientTarget=ClientRedirectFromHtml(bodyFinalUrl.empty()?url:bodyFinalUrl,pageBody);pages.push_back(HttpPageRecord(url,status,clientTarget.empty()?result.finalUrl:clientTarget));}
+        if(result.timedOut)pages.push_back(HttpTimeoutPageRecord(url));else if(!status.empty()&&candidate.rootCode!=404){std::wstring clientTarget=ClientRedirectFromHtml(bodyFinalUrl.empty()?url:bodyFinalUrl,pageBody);pages.push_back(HttpPageRecord(url,status,clientTarget.empty()?result.finalUrl:clientTarget));}
         if((candidate.rootCode>=200&&candidate.rootCode<400)||candidate.rootCode==404){responding.push_back(candidate);plainHttpAvailable|=!candidate.secure&&(candidate.port==80||candidate.port==8080);}
         if(!status.empty()&&candidate.rootCode!=404){
             std::wstring title=XmlTag(pageBody,L"title"),brand=BrandFromText(title);
@@ -2095,12 +2247,12 @@ void CheckRouter() {
     if(plainHttpAvailable){
         const std::array<const wchar_t*,5> paths={L"/index.html",L"/login.html",L"/login",L"/cgi-bin/luci",L"/webpages/index.html"};
         std::vector<std::future<RouterWebResult>> pageChecks;std::vector<std::wstring> pageUrls;
-        for(const auto& candidate:responding)if(!candidate.secure)for(const auto* path:paths){if(candidate.rootCode==200&&wcscmp(path,L"/index.html")==0)continue;std::wstring route=path;pageUrls.push_back(L"http://"+gateway+L":"+std::to_wstring(candidate.port)+route);pageChecks.push_back(std::async(std::launch::async,[gateway,candidate,route](){RouterWebResult result;result.status=HttpGet(gateway,candidate.port,route,false,500,&result.finalUrl);return result;}));}
-        for(size_t i=0;i<pageChecks.size();++i){try{RouterWebResult result=pageChecks[i].get();if(!result.status.empty()&&_wtoi(result.status.c_str())!=404)pages.push_back(HttpPageRecord(pageUrls[i],result.status,result.finalUrl));}catch(...){}}
+        for(const auto& candidate:responding)if(!candidate.secure)for(const auto* path:paths){if(candidate.rootCode==200&&wcscmp(path,L"/index.html")==0)continue;std::wstring route=path;pageUrls.push_back(L"http://"+gateway+L":"+std::to_wstring(candidate.port)+route);pageChecks.push_back(std::async(std::launch::async,[gateway,candidate,route](){RouterWebResult result;result.status=HttpGet(gateway,candidate.port,route,false,5000,&result.finalUrl,&result.timedOut);return result;}));}
+        for(size_t i=0;i<pageChecks.size();++i){try{RouterWebResult result=pageChecks[i].get();if(result.timedOut)pages.push_back(HttpTimeoutPageRecord(pageUrls[i]));else if(!result.status.empty()&&_wtoi(result.status.c_str())!=404)pages.push_back(HttpPageRecord(pageUrls[i],result.status,result.finalUrl));}catch(...){}}
     }
     NormalizePageRecords(pages);
     std::lock_guard<std::mutex> lock(g_dataMutex);g_routerVendor=vendor;g_routerModel=routerModel;g_routerPages=std::move(pages);g_routerResponseTime=responseTime;g_routerMac=macText;g_routerMetadata=std::move(metadata);
-    for(auto& device:g_devices)if(device.ip==gateway){if(device.vendor.empty()||device.vendor==L"Unknown vendor")device.vendor=vendor;device.mac=macText.empty()?device.mac:macText;break;}
+    for(auto& device:g_devices)if(device.ip==gateway){if(!IsFallbackName(routerName,gateway))device.name=routerName;if(device.vendor.empty()||device.vendor==L"Unknown vendor")device.vendor=vendor;device.mac=macText.empty()?device.mac:macText;break;}
     g_routerCheckStatus=L"Check complete. Response time: "+responseTime+L"; "+std::to_wstring(g_routerPages.size())+L" router pages checked.";
 }
 void StartRouterCheck() {
@@ -2184,6 +2336,8 @@ void LoadScanPreferences() {
     read(QStringLiteral("upnp"),g_upnpDiscovery);read(QStringLiteral("mdns"),g_mdnsDiscovery);read(QStringLiteral("wsd"),g_wsdDiscovery);read(QStringLiteral("udpDiscovery"),g_udpDiscovery);read(QStringLiteral("arpDiscovery"),g_arpDiscovery);
     read(QStringLiteral("hostname"),g_hostnameDiscovery);read(QStringLiteral("hostedPages"),g_hostedPageScan);read(QStringLiteral("sharedFolders"),g_sharedFolderScan);
     read(QStringLiteral("printerMetadata"),g_printerMetadataScan);read(QStringLiteral("routerMetadata"),g_routerMetadataScan);read(QStringLiteral("pagePreviews"),g_pagePreviewCapture);
+    read(QStringLiteral("optimizeSpeed"),g_optimizeSpeed);
+    g_nameOverlapAttempts=(unsigned)std::max(1,std::min(10,settings.value(QStringLiteral("Scan/nameOverlapAttempts"),1).toInt()));
     read(QStringLiteral("dnsNames"),g_nameDns);read(QStringLiteral("netbiosNames"),g_nameNetbios);read(QStringLiteral("llmnrNames"),g_nameLlmnr);
     read(QStringLiteral("mdnsNames"),g_nameMdns);read(QStringLiteral("snmpNames"),g_nameSnmp);read(QStringLiteral("smbNames"),g_nameSmb);read(QStringLiteral("bannerNames"),g_nameBanners);
     g_showOfflineDevices=settings.value(QStringLiteral("Scan/showOfflineV2"),false).toBool();
@@ -2191,23 +2345,85 @@ void LoadScanPreferences() {
     g_newColoring=settings.value(QStringLiteral("Map/newColoringV1"),false).toBool();
     std::lock_guard<std::mutex> lock(g_settingsMutex);g_enabledPorts.clear();for(auto port:kPorts)if(settings.value(QStringLiteral("Services/%1").arg(port),true).toBool())g_enabledPorts.insert(port);
 }
+QString ScanTarExecutable() {
+    QString executable=QStandardPaths::findExecutable(QStringLiteral("tar.exe"));
+    if(executable.isEmpty())executable=QStringLiteral("C:/Windows/System32/tar.exe");
+    return executable;
+}
+bool RunScanTar(const QStringList& arguments,QString* errorText=nullptr) {
+    QProcess process;process.start(ScanTarExecutable(),arguments);
+    if(!process.waitForStarted(5000)){if(errorText)*errorText=process.errorString();return false;}
+    if(!process.waitForFinished(120000)){process.kill();process.waitForFinished();if(errorText)*errorText=QStringLiteral("Archive operation timed out.");return false;}
+    if(process.exitStatus()!=QProcess::NormalExit||process.exitCode()!=0){if(errorText)*errorText=QString::fromLocal8Bit(process.readAllStandardError()).trimmed();return false;}
+    return true;
+}
+bool WriteScanJson(const QString& path,const QJsonObject& object) {
+    QFile file(path);return file.open(QIODevice::WriteOnly)&&file.write(QJsonDocument(object).toJson(QJsonDocument::Indented))>=0&&file.flush();
+}
+bool ReadScanJson(const QString& path,QJsonObject* object) {
+    QFile file(path);if(!object||!file.open(QIODevice::ReadOnly))return false;QJsonParseError error;QJsonDocument document=QJsonDocument::fromJson(file.readAll(),&error);if(error.error!=QJsonParseError::NoError||!document.isObject())return false;*object=document.object();return true;
+}
+bool IsSafeScanArchiveEntry(QString entry) {
+    entry.replace(QChar('\\'),QChar('/'));while(entry.startsWith(QStringLiteral("./")))entry.remove(0,2);if(entry==QStringLiteral(".")||entry.isEmpty())return true;
+    if(entry==QStringLiteral("manifest.json")||entry==QStringLiteral("devices.json")||entry==QStringLiteral("router.json")||entry==QStringLiteral("hosted_pages.json")||entry==QStringLiteral("assets")||entry==QStringLiteral("assets/"))return true;
+    if(!entry.startsWith(QStringLiteral("assets/"))||!entry.endsWith(QStringLiteral(".png")))return false;
+    QString name=entry.mid(7,entry.size()-11);if(name.size()!=64)return false;for(QChar c:name)if(!((c>=QChar('0')&&c<=QChar('9'))||(c>=QChar('a')&&c<=QChar('f'))))return false;return true;
+}
 void SaveScan() {
-    if(!g_mainWidget)return;QString path=g_mcpFilePath.empty()?QFileDialog::getSaveFileName(g_mainWidget,QStringLiteral("Save scan"),QStringLiteral("scan.json"),QStringLiteral("JSON scan (*.json)")):Q(g_mcpFilePath);if(path.isEmpty())return;if(!path.endsWith(QStringLiteral(".json"),Qt::CaseInsensitive))path+=QStringLiteral(".json");
-    QJsonObject root;root.insert(QStringLiteral("format"),QStringLiteral("AdvancedIPScannerExtended"));root.insert(QStringLiteral("version"),1);root.insert(QStringLiteral("range"),Q(g_scanRange));root.insert(QStringLiteral("savedAt"),QDateTime::currentDateTimeUtc().toString(Qt::ISODate));
-    QJsonArray devices;
+    if(!g_mainWidget)return;
+    QString path=g_mcpFilePath.empty()?QFileDialog::getSaveFileName(g_mainWidget,QStringLiteral("Save scan"),QStringLiteral("scan.scan"),QStringLiteral("Scan archive (*.scan)")):Q(g_mcpFilePath);if(path.isEmpty())return;
+    if(!path.endsWith(QStringLiteral(".scan"),Qt::CaseInsensitive)){int dot=path.lastIndexOf(QChar('.'));if(dot>path.lastIndexOf(QChar('/'))&&dot>path.lastIndexOf(QChar('\\')))path.truncate(dot);path+=QStringLiteral(".scan");}
+    QJsonObject manifest;manifest.insert(QStringLiteral("format"),QStringLiteral("AdvancedIPScannerExtended"));manifest.insert(QStringLiteral("version"),2);manifest.insert(QStringLiteral("range"),Q(g_scanRange));manifest.insert(QStringLiteral("savedAt"),QDateTime::currentDateTimeUtc().toString(Qt::ISODate));
+    QJsonArray devices,routerPages,routerDetails,hostedPages;QString routerVendor,routerModel,routerResponse,routerMac,routerStatus;std::map<std::wstring,HostedPageMetadata> metadataSnapshot;
     {std::lock_guard<std::mutex> lock(g_dataMutex);for(const auto& device:g_devices){QJsonObject item;item.insert(QStringLiteral("ip"),Q(device.ip));item.insert(QStringLiteral("name"),Q(device.name));item.insert(QStringLiteral("type"),Q(device.type));item.insert(QStringLiteral("os"),Q(device.os));item.insert(QStringLiteral("mac"),Q(device.mac));item.insert(QStringLiteral("vendor"),Q(device.vendor));item.insert(QStringLiteral("model"),Q(device.model));item.insert(QStringLiteral("user"),Q(device.user));item.insert(QStringLiteral("printerInfo"),Q(device.printerInfo));item.insert(QStringLiteral("ttl"),(int)device.ttl);item.insert(QStringLiteral("online"),device.online);item.insert(QStringLiteral("observed"),device.observed);QJsonArray ports,pages,shares,files;for(auto port:device.ports)ports.append((int)port);for(const auto& page:device.pages)pages.append(Q(page));for(const auto& share:device.shares)shares.append(Q(share));for(const auto& file:device.sharedFiles)files.append(Q(file));item.insert(QStringLiteral("ports"),ports);item.insert(QStringLiteral("pages"),pages);item.insert(QStringLiteral("shares"),shares);item.insert(QStringLiteral("sharedFiles"),files);devices.append(item);}
-        root.insert(QStringLiteral("routerVendor"),Q(g_routerVendor));root.insert(QStringLiteral("routerModel"),Q(g_routerModel));root.insert(QStringLiteral("routerResponseTime"),Q(g_routerResponseTime));root.insert(QStringLiteral("routerMac"),Q(g_routerMac));root.insert(QStringLiteral("routerStatus"),Q(g_routerCheckStatus));QJsonArray routerPages,routerDetails;for(const auto& page:g_routerPages)routerPages.append(Q(page));for(const auto& detail:g_routerMetadata)routerDetails.append(Q(detail));root.insert(QStringLiteral("routerPages"),routerPages);root.insert(QStringLiteral("routerMetadata"),routerDetails);
+        routerVendor=Q(g_routerVendor);routerModel=Q(g_routerModel);routerResponse=Q(g_routerResponseTime);routerMac=Q(g_routerMac);routerStatus=Q(g_routerCheckStatus);for(const auto& page:g_routerPages)routerPages.append(Q(page));for(const auto& detail:g_routerMetadata)routerDetails.append(Q(detail));metadataSnapshot=g_hostedPageMetadata;
     }
-    root.insert(QStringLiteral("devices"),devices);QSaveFile file(path);if(!file.open(QIODevice::WriteOnly)||file.write(QJsonDocument(root).toJson(QJsonDocument::Indented))<0||!file.commit()){QMessageBox::warning(g_mainWidget,QStringLiteral("Save scan"),QStringLiteral("Could not save the scan file."));return;}
+    QTemporaryDir staging;QTemporaryDir archiveFolder;if(!staging.isValid()||!archiveFolder.isValid()){QMessageBox::warning(g_mainWidget,QStringLiteral("Save scan"),QStringLiteral("Could not create temporary archive files."));return;}
+    const QString assetsDirectory=QDir(staging.path()).filePath(QStringLiteral("assets"));if(!QDir().mkpath(assetsDirectory)){QMessageBox::warning(g_mainWidget,QStringLiteral("Save scan"),QStringLiteral("Could not create the scan assets folder."));return;}
+    QHash<QString,QString> assetByHash;
+    auto addImageAsset=[&](const QImage& image)->QString{if(image.isNull())return QString();QByteArray bytes;QBuffer buffer(&bytes);if(!buffer.open(QIODevice::WriteOnly)||!image.save(&buffer,"PNG"))return QString();QString hash=QString::fromLatin1(QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex());QString relative=QStringLiteral("assets/")+hash+QStringLiteral(".png");if(!assetByHash.contains(hash)){QFile file(QDir(staging.path()).filePath(relative));if(!file.open(QIODevice::WriteOnly)||file.write(bytes)!=bytes.size())return QString();assetByHash.insert(hash,relative);}return relative;};
+    for(auto it=metadataSnapshot.begin();it!=metadataSnapshot.end();++it){QJsonObject item;item.insert(QStringLiteral("url"),Q(it->first));if(!it->second.title.empty())item.insert(QStringLiteral("title"),Q(it->second.title));QString previewAsset=addImageAsset(it->second.preview),iconAsset=addImageAsset(it->second.icon);if(!previewAsset.isEmpty())item.insert(QStringLiteral("previewAsset"),previewAsset);if(!iconAsset.isEmpty())item.insert(QStringLiteral("iconAsset"),iconAsset);hostedPages.append(item);}
+    QJsonObject router;router.insert(QStringLiteral("routerVendor"),routerVendor);router.insert(QStringLiteral("routerModel"),routerModel);router.insert(QStringLiteral("routerResponseTime"),routerResponse);router.insert(QStringLiteral("routerMac"),routerMac);router.insert(QStringLiteral("routerStatus"),routerStatus);router.insert(QStringLiteral("routerPages"),routerPages);router.insert(QStringLiteral("routerMetadata"),routerDetails);
+    if(!WriteScanJson(QDir(staging.path()).filePath(QStringLiteral("manifest.json")),manifest)||!WriteScanJson(QDir(staging.path()).filePath(QStringLiteral("devices.json")),QJsonObject{{QStringLiteral("devices"),devices}})||!WriteScanJson(QDir(staging.path()).filePath(QStringLiteral("router.json")),router)||!WriteScanJson(QDir(staging.path()).filePath(QStringLiteral("hosted_pages.json")),QJsonObject{{QStringLiteral("hostedPages"),hostedPages}})){QMessageBox::warning(g_mainWidget,QStringLiteral("Save scan"),QStringLiteral("Could not write the scan archive contents."));return;}
+    QString archivePath=QDir(archiveFolder.path()).filePath(QStringLiteral("scan.zip")),error;if(!RunScanTar(QStringList()<<QStringLiteral("-a")<<QStringLiteral("-c")<<QStringLiteral("-f")<<archivePath<<QStringLiteral("-C")<<staging.path()<<QStringLiteral("manifest.json")<<QStringLiteral("devices.json")<<QStringLiteral("router.json")<<QStringLiteral("hosted_pages.json")<<QStringLiteral("assets"),&error)){QMessageBox::warning(g_mainWidget,QStringLiteral("Save scan"),QStringLiteral("Could not create the ZIP archive. %1").arg(error));return;}
+    QFile archive(archivePath);QSaveFile output(path);if(!archive.open(QIODevice::ReadOnly)||!output.open(QIODevice::WriteOnly)||output.write(archive.readAll())<0||!output.commit()){QMessageBox::warning(g_mainWidget,QStringLiteral("Save scan"),QStringLiteral("Could not save the .scan archive."));return;}
 }
 void LoadScan() {
-    if(!g_mainWidget)return;QString path=g_mcpFilePath.empty()?QFileDialog::getOpenFileName(g_mainWidget,QStringLiteral("Load scan"),QString(),QStringLiteral("JSON scan (*.json)")):Q(g_mcpFilePath);if(path.isEmpty())return;
-    QFile file(path);if(!file.open(QIODevice::ReadOnly)){QMessageBox::warning(g_mainWidget,QStringLiteral("Load scan"),QStringLiteral("Could not open the scan file."));return;}QJsonParseError parseError;QJsonDocument document=QJsonDocument::fromJson(file.readAll(),&parseError);if(parseError.error!=QJsonParseError::NoError||!document.isObject()){QMessageBox::warning(g_mainWidget,QStringLiteral("Load scan"),QStringLiteral("This is not a valid JSON scan file."));return;}
-    QJsonObject root=document.object();std::vector<Device> devices;QJsonArray entries=root.value(QStringLiteral("devices")).toArray();if(entries.size()>10000){QMessageBox::warning(g_mainWidget,QStringLiteral("Load scan"),QStringLiteral("The scan file contains too many devices."));return;}
-    for(const auto& value:entries){if(!value.isObject())continue;QJsonObject item=value.toObject();Device device;device.ip=item.value(QStringLiteral("ip")).toString().toStdWString();IN_ADDR address{};if(InetPtonW(AF_INET,device.ip.c_str(),&address)!=1)continue;device.name=item.value(QStringLiteral("name")).toString().toStdWString();device.type=item.value(QStringLiteral("type")).toString().toStdWString();device.os=item.value(QStringLiteral("os")).toString().toStdWString();device.mac=item.value(QStringLiteral("mac")).toString().toStdWString();device.vendor=item.value(QStringLiteral("vendor")).toString().toStdWString();device.model=item.value(QStringLiteral("model")).toString().toStdWString();device.user=item.value(QStringLiteral("user")).toString().toStdWString();device.printerInfo=item.value(QStringLiteral("printerInfo")).toString().toStdWString();device.ttl=(unsigned char)std::max(0,std::min(255,item.value(QStringLiteral("ttl")).toInt()));device.online=item.value(QStringLiteral("online")).toBool();device.observed=item.value(QStringLiteral("observed")).toBool(device.online);device.detailsScanned=true;device.portsScanned=true;for(const auto& port:item.value(QStringLiteral("ports")).toArray()){int number=port.toInt();if(number>0&&number<=65535)device.ports.push_back((unsigned short)number);}for(const auto& page:item.value(QStringLiteral("pages")).toArray())device.pages.push_back(page.toString().toStdWString());for(const auto& share:item.value(QStringLiteral("shares")).toArray())device.shares.push_back(share.toString().toStdWString());for(const auto& name:item.value(QStringLiteral("sharedFiles")).toArray())device.sharedFiles.push_back(name.toString().toStdWString());NormalizePageRecords(device.pages);devices.push_back(std::move(device));}
+    if(!g_mainWidget)return;QString path=g_mcpFilePath.empty()?QFileDialog::getOpenFileName(g_mainWidget,QStringLiteral("Load scan"),QString(),QStringLiteral("Scan archive (*.scan);;Legacy JSON scan (*.json)")):Q(g_mcpFilePath);if(path.isEmpty())return;
+    QJsonObject root;std::map<std::wstring,HostedPageMetadata> loadedHostedMetadata;
+    if(path.endsWith(QStringLiteral(".scan"),Qt::CaseInsensitive)){
+        QString error;QStringList listingArguments;listingArguments<<QStringLiteral("-tf")<<path;if(!RunScanTar(listingArguments,&error)){QMessageBox::warning(g_mainWidget,QStringLiteral("Load scan"),QStringLiteral("This .scan file is not a readable ZIP archive. %1").arg(error));return;}
+        QStringList verboseArguments;verboseArguments<<QStringLiteral("-tvf")<<path;QProcess listing;listing.start(ScanTarExecutable(),verboseArguments);if(!listing.waitForStarted(5000)||!listing.waitForFinished(30000)){listing.kill();QMessageBox::warning(g_mainWidget,QStringLiteral("Load scan"),QStringLiteral("Could not inspect the scan archive contents."));return;}QByteArray verbose=listing.readAllStandardOutput();for(const QByteArray& line:verbose.split('\n')){QByteArray trimmed=line.trimmed();if(trimmed.isEmpty())continue;char kind=trimmed.at(0);if(kind!='-'&&kind!='d'){QMessageBox::warning(g_mainWidget,QStringLiteral("Load scan"),QStringLiteral("The scan archive contains an unsupported file type."));return;}}
+        QProcess namesProcess;namesProcess.start(ScanTarExecutable(),listingArguments);if(!namesProcess.waitForStarted(5000)||!namesProcess.waitForFinished(30000)){namesProcess.kill();QMessageBox::warning(g_mainWidget,QStringLiteral("Load scan"),QStringLiteral("Could not inspect the scan archive filenames."));return;}QStringList names=QString::fromLocal8Bit(namesProcess.readAllStandardOutput()).split(QChar('\n'),QString::SkipEmptyParts);for(QString entry:names){entry=entry.trimmed();if(!IsSafeScanArchiveEntry(entry)){QMessageBox::warning(g_mainWidget,QStringLiteral("Load scan"),QStringLiteral("The scan archive contains an unsafe filename."));return;}}
+        QTemporaryDir extracted;if(!extracted.isValid()){QMessageBox::warning(g_mainWidget,QStringLiteral("Load scan"),QStringLiteral("Could not create a temporary folder to open the scan."));return;}QStringList extractArguments;extractArguments<<QStringLiteral("-xf")<<path<<QStringLiteral("-C")<<extracted.path();if(!RunScanTar(extractArguments,&error)){QMessageBox::warning(g_mainWidget,QStringLiteral("Load scan"),QStringLiteral("Could not extract the scan archive. %1").arg(error));return;}
+        QJsonObject manifest,deviceRoot,router;if(!ReadScanJson(QDir(extracted.path()).filePath(QStringLiteral("manifest.json")),&manifest)||!ReadScanJson(QDir(extracted.path()).filePath(QStringLiteral("devices.json")),&deviceRoot)||!ReadScanJson(QDir(extracted.path()).filePath(QStringLiteral("router.json")),&router)){QMessageBox::warning(g_mainWidget,QStringLiteral("Load scan"),QStringLiteral("The scan archive is missing required JSON files."));return;}QJsonObject hosted;if(!ReadScanJson(QDir(extracted.path()).filePath(QStringLiteral("hosted_pages.json")),&hosted)){QMessageBox::warning(g_mainWidget,QStringLiteral("Load scan"),QStringLiteral("The scan archive has invalid hosted-page metadata."));return;}
+        root=router;root.insert(QStringLiteral("format"),manifest.value(QStringLiteral("format")));root.insert(QStringLiteral("version"),manifest.value(QStringLiteral("version")));root.insert(QStringLiteral("range"),manifest.value(QStringLiteral("range")));root.insert(QStringLiteral("devices"),deviceRoot.value(QStringLiteral("devices")));
+        for(const auto& value:hosted.value(QStringLiteral("hostedPages")).toArray()){if(!value.isObject())continue;QJsonObject item=value.toObject();QString key=item.value(QStringLiteral("url")).toString();if(key.isEmpty())continue;HostedPageMetadata metadata;metadata.title=item.value(QStringLiteral("title")).toString().toStdWString();for(const QString& field:QStringList()<<QStringLiteral("previewAsset")<<QStringLiteral("iconAsset")){QString relative=item.value(field).toString();if(relative.isEmpty())continue;if(!IsSafeScanArchiveEntry(relative))continue;QImage image(QDir(extracted.path()).filePath(relative));if(image.isNull())continue;if(field==QStringLiteral("previewAsset"))metadata.preview=image;else metadata.icon=image;}metadata.queued=false;loadedHostedMetadata[key.toStdWString()]=metadata;}
+    }else{
+        QFile file(path);if(!file.open(QIODevice::ReadOnly)){QMessageBox::warning(g_mainWidget,QStringLiteral("Load scan"),QStringLiteral("Could not open the scan file."));return;}QJsonParseError parseError;QJsonDocument document=QJsonDocument::fromJson(file.readAll(),&parseError);if(parseError.error!=QJsonParseError::NoError||!document.isObject()){QMessageBox::warning(g_mainWidget,QStringLiteral("Load scan"),QStringLiteral("This is not a valid JSON scan file."));return;}root=document.object();
+    }
+    std::vector<Device> devices;QJsonArray entries=root.value(QStringLiteral("devices")).toArray();if(entries.size()>10000){QMessageBox::warning(g_mainWidget,QStringLiteral("Load scan"),QStringLiteral("The scan file contains too many devices."));return;}
+    for(const auto& value:entries){if(!value.isObject())continue;QJsonObject item=value.toObject();Device device;device.ip=item.value(QStringLiteral("ip")).toString().toStdWString();IN_ADDR address{};if(InetPtonW(AF_INET,device.ip.c_str(),&address)!=1)continue;device.name=item.value(QStringLiteral("name")).toString().toStdWString();device.type=item.value(QStringLiteral("type")).toString().toStdWString();device.os=item.value(QStringLiteral("os")).toString().toStdWString();device.mac=item.value(QStringLiteral("mac")).toString().toStdWString();device.vendor=item.value(QStringLiteral("vendor")).toString().toStdWString();device.model=item.value(QStringLiteral("model")).toString().toStdWString();device.user=item.value(QStringLiteral("user")).toString().toStdWString();device.printerInfo=item.value(QStringLiteral("printerInfo")).toString().toStdWString();device.ttl=(unsigned char)std::max(0,std::min(255,item.value(QStringLiteral("ttl")).toInt()));device.online=item.value(QStringLiteral("online")).toBool();device.observed=item.value(QStringLiteral("observed")).toBool(device.online);device.detailsScanned=true;device.portsScanned=true;for(const auto& port:item.value(QStringLiteral("ports")).toArray()){int number=port.toInt();if(number>0&&number<=65535)device.ports.push_back((unsigned short)number);}for(const auto& page:item.value(QStringLiteral("pages")).toArray())device.pages.push_back(page.toString().toStdWString());for(const auto& share:item.value(QStringLiteral("shares")).toArray())device.shares.push_back(share.toString().toStdWString());for(const auto& name:item.value(QStringLiteral("sharedFiles")).toArray())device.sharedFiles.push_back(name.toString().toStdWString());NormalizePageRecords(device.pages);if(g_optimizeSpeed.load()&&!device.online)ClearOfflineDeviceDetails(device);devices.push_back(std::move(device));}
     std::sort(devices.begin(),devices.end(),[](const Device& a,const Device& b){return IPv4Number(a.ip)<IPv4Number(b.ip);});
     {std::lock_guard<std::mutex> lock(g_dataMutex);g_devices=std::move(devices);g_scanRange=root.value(QStringLiteral("range")).toString().toStdWString();g_routerVendor=root.value(QStringLiteral("routerVendor")).toString(QStringLiteral("Unknown vendor")).toStdWString();g_routerModel=root.value(QStringLiteral("routerModel")).toString().toStdWString();g_routerResponseTime=root.value(QStringLiteral("routerResponseTime")).toString(QStringLiteral("Not measured")).toStdWString();g_routerMac=root.value(QStringLiteral("routerMac")).toString().toStdWString();g_routerCheckStatus=root.value(QStringLiteral("routerStatus")).toString(QStringLiteral("Loaded from scan file.")).toStdWString();g_routerPages.clear();g_routerMetadata.clear();for(const auto& page:root.value(QStringLiteral("routerPages")).toArray())g_routerPages.push_back(page.toString().toStdWString());for(const auto& detail:root.value(QStringLiteral("routerMetadata")).toArray())g_routerMetadata.push_back(detail.toString().toStdWString());}
-    g_hostedPageMetadata.clear();g_mapPositions.clear();g_showOfflineDevices=false;if(g_showOfflineToggle)g_showOfflineToggle->setChecked(false);if(g_resultsSortProxy)g_resultsSortProxy->invalidateFilter();RefreshTable();RefreshMap();RefreshRouterPage();if(g_statusBar)g_statusBar->showMessage(QStringLiteral("Scan loaded from JSON."),4000);
+    {std::lock_guard<std::mutex> lock(g_dataMutex);g_hostedPageMetadata=std::move(loadedHostedMetadata);}g_mapPositions.clear();g_showOfflineDevices=false;if(g_showOfflineToggle)g_showOfflineToggle->setChecked(false);if(g_resultsSortProxy)g_resultsSortProxy->invalidateFilter();RefreshTable();RefreshMap();RefreshRouterPage();if(g_statusBar)g_statusBar->showMessage(QStringLiteral("Scan loaded."),4000);
+}
+void ClearScanData() {
+    if(g_scanning.load())return;
+    if(g_servicesProxy)g_servicesProxy->ClearSourceRows();
+    {
+        std::lock_guard<std::mutex> lock(g_dataMutex);
+        g_devices.clear();g_scanRange.clear();g_scanMessage=L"Scan data cleared.";
+        g_routerVendor=L"Unknown vendor";g_routerModel.clear();g_routerMac.clear();g_routerResponseTime=L"Not measured";
+        g_routerPages.clear();g_routerMetadata.clear();g_routerCheckStatus=L"Scan data cleared.";g_hostedPageMetadata.clear();
+    }
+    {std::lock_guard<std::mutex> lock(g_previewMutex);g_previewQueue.clear();}
+    g_mapPositions.clear();g_mapUserNavigated=false;g_scanProgress=0;g_scanTotal=0;g_scanPhase=0;
+    if(g_resultsSortProxy)g_resultsSortProxy->invalidateFilter();
+    RefreshTable();RefreshMap();RefreshRouterPage();RefreshPrinterTable();
+    if(g_statusLabel)g_statusLabel->setText(QStringLiteral("Scan data cleared. Start a new scan from the shared toolbar."));
+    if(g_scanProgressWidget)g_scanProgressWidget->hide();
+    if(g_statusBar)g_statusBar->showMessage(QStringLiteral("Scan data cleared."),3000);
 }
 void AddBoolSetting(QVBoxLayout* layout,const QString& label,const QString& key,std::atomic<bool>& target) {
     auto* check=new QCheckBox(label,layout->parentWidget());check->setChecked(target.load());layout->addWidget(check);
@@ -2218,7 +2434,7 @@ void ShowScanSettings() {
     auto addGroup=[&](const QString& title){auto* group=new QGroupBox(title,content);auto* layout=new QVBoxLayout(group);contentLayout->addWidget(group);return layout;};
     auto* discovery=addGroup(QStringLiteral("Discovery methods"));AddBoolSetting(discovery,QStringLiteral("Advanced IP Scanner original discovery engine"),QStringLiteral("originalEngine"),g_useOriginalEngine);AddBoolSetting(discovery,QStringLiteral("ICMP echo discovery"),QStringLiteral("icmp"),g_icmpDiscovery);AddBoolSetting(discovery,QStringLiteral("TCP presence checks"),QStringLiteral("tcpPresence"),g_tcpPresenceDiscovery);AddBoolSetting(discovery,QStringLiteral("UDP name and time-service checks"),QStringLiteral("udpDiscovery"),g_udpDiscovery);AddBoolSetting(discovery,QStringLiteral("Neighbor table discovery (ARP)"),QStringLiteral("arpDiscovery"),g_arpDiscovery);AddBoolSetting(discovery,QStringLiteral("UPnP / SSDP discovery"),QStringLiteral("upnp"),g_upnpDiscovery);AddBoolSetting(discovery,QStringLiteral("mDNS discovery"),QStringLiteral("mdns"),g_mdnsDiscovery);AddBoolSetting(discovery,QStringLiteral("Windows device discovery (WSD)"),QStringLiteral("wsd"),g_wsdDiscovery);AddBoolSetting(discovery,QStringLiteral("Show offline addresses in results"),QStringLiteral("showOfflineV2"),g_showOfflineDevices);
     auto* identity=addGroup(QStringLiteral("Device names and details"));AddBoolSetting(identity,QStringLiteral("Resolve device names"),QStringLiteral("hostname"),g_hostnameDiscovery);AddBoolSetting(identity,QStringLiteral("DNS reverse lookup"),QStringLiteral("dnsNames"),g_nameDns);AddBoolSetting(identity,QStringLiteral("NetBIOS name lookup"),QStringLiteral("netbiosNames"),g_nameNetbios);AddBoolSetting(identity,QStringLiteral("LLMNR name lookup"),QStringLiteral("llmnrNames"),g_nameLlmnr);AddBoolSetting(identity,QStringLiteral("mDNS name lookup"),QStringLiteral("mdnsNames"),g_nameMdns);AddBoolSetting(identity,QStringLiteral("SNMP system name lookup"),QStringLiteral("snmpNames"),g_nameSnmp);AddBoolSetting(identity,QStringLiteral("SMB computer name lookup"),QStringLiteral("smbNames"),g_nameSmb);AddBoolSetting(identity,QStringLiteral("Service banner name lookup"),QStringLiteral("bannerNames"),g_nameBanners);
-    auto* detail=addGroup(QStringLiteral("Additional scans"));AddBoolSetting(detail,QStringLiteral("Hosted pages"),QStringLiteral("hostedPages"),g_hostedPageScan);AddBoolSetting(detail,QStringLiteral("Shared folders and sample files"),QStringLiteral("sharedFolders"),g_sharedFolderScan);AddBoolSetting(detail,QStringLiteral("Printer metadata"),QStringLiteral("printerMetadata"),g_printerMetadataScan);AddBoolSetting(detail,QStringLiteral("Router metadata and hosted pages"),QStringLiteral("routerMetadata"),g_routerMetadataScan);AddBoolSetting(detail,QStringLiteral("Capture page icons and previews"),QStringLiteral("pagePreviews"),g_pagePreviewCapture);
+    auto* detail=addGroup(QStringLiteral("Additional scans"));AddBoolSetting(detail,QStringLiteral("Optimize speed (offline devices show only their IP)"),QStringLiteral("optimizeSpeed"),g_optimizeSpeed);AddBoolSetting(detail,QStringLiteral("Hosted pages"),QStringLiteral("hostedPages"),g_hostedPageScan);AddBoolSetting(detail,QStringLiteral("Shared folders and sample files"),QStringLiteral("sharedFolders"),g_sharedFolderScan);AddBoolSetting(detail,QStringLiteral("Printer metadata"),QStringLiteral("printerMetadata"),g_printerMetadataScan);AddBoolSetting(detail,QStringLiteral("Router metadata and hosted pages"),QStringLiteral("routerMetadata"),g_routerMetadataScan);AddBoolSetting(detail,QStringLiteral("Capture page icons and previews"),QStringLiteral("pagePreviews"),g_pagePreviewCapture);
     auto* serviceGroup=new QGroupBox(QStringLiteral("TCP services (%1 ports)").arg(kPorts.size()),content);auto* serviceGrid=new QGridLayout(serviceGroup);contentLayout->addWidget(serviceGroup);
     QSettings saved(QStringLiteral("Advanced IP Scanner"),QStringLiteral("Advanced IP Scanner Extended"));for(size_t i=0;i<kPorts.size();++i){unsigned short port=kPorts[i];auto* check=new QCheckBox(QStringLiteral("%1 — %2").arg(port).arg(Q(ServiceLabel(port))),serviceGroup);check->setChecked(saved.value(QStringLiteral("Services/%1").arg(port),true).toBool());serviceGrid->addWidget(check,(int)(i/2),(int)(i%2));QObject::connect(check,&QCheckBox::toggled,check,[port](bool enabled){std::lock_guard<std::mutex> lock(g_settingsMutex);if(enabled)g_enabledPorts.insert(port);else g_enabledPorts.erase(port);QSettings settings(QStringLiteral("Advanced IP Scanner"),QStringLiteral("Advanced IP Scanner Extended"));settings.setValue(QStringLiteral("Services/%1").arg(port),enabled);});}
     contentLayout->addStretch(1);auto* buttons=new QDialogButtonBox(QDialogButtonBox::Close,&dialog);QObject::connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);QObject::connect(buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);root->addWidget(buttons);dialog.exec();
@@ -2277,32 +2493,37 @@ void InstallQtTabs() {
     auto* optionsToolbar=new QToolBar(QStringLiteral("Scanner options"),g_mainWidget);g_optionsToolbar=optionsToolbar;optionsToolbar->setObjectName(QStringLiteral("aipsOptionsToolbar"));optionsToolbar->setMovable(false);optionsToolbar->setFloatable(false);g_mainWidget->addToolBar(Qt::TopToolBarArea,optionsToolbar);
     if(!g_ipMaskButton){auto* ipButton=new QToolButton(optionsToolbar);ipButton->setText(QStringLiteral("IP"));ipButton->setObjectName(QStringLiteral("aipsIpMask"));ipButton->setIcon(g_mainWidget->style()->standardIcon(QStyle::SP_ComputerIcon));ipButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);ipButton->setCheckable(true);ipButton->setChecked(g_useIpMask.load());ipButton->setToolTip(QStringLiteral("Include the active adapter's IP subnet."));optionsToolbar->addWidget(ipButton);g_ipMaskButton=ipButton;}
     if(!g_cMaskButton){auto* cButton=new QToolButton(optionsToolbar);cButton->setText(QStringLiteral("C"));cButton->setObjectName(QStringLiteral("aipsClassCMask"));cButton->setIcon(g_mainWidget->style()->standardIcon(QStyle::SP_DriveNetIcon));cButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);cButton->setCheckable(true);cButton->setChecked(g_useClassC.load());cButton->setToolTip(QStringLiteral("Include the local Class C subnet."));optionsToolbar->addWidget(cButton);g_cMaskButton=cButton;}
-    auto* globalScan=new QToolButton(optionsToolbar);globalScan->setText(QStringLiteral("Scan"));globalScan->setObjectName(QStringLiteral("aipsGlobalScanButton"));globalScan->setToolButtonStyle(Qt::ToolButtonTextOnly);globalScan->setMinimumWidth(84);globalScan->setEnabled(true);optionsToolbar->addWidget(globalScan);g_globalScanButton=globalScan;QObject::connect(globalScan,&QToolButton::clicked,globalScan,[](){std::wstring range=SelectedScanRange();if(range.empty())NotifyNoScanMaskSelected();else BeginScan(range);});
+    if(g_originalScanButton){bool moved=false;for(auto* toolbar:g_mainWidget->findChildren<QToolBar*>()){for(auto* action:toolbar->actions()){if(toolbar->widgetForAction(action)!=g_originalScanButton)continue;if(toolbar!=optionsToolbar){toolbar->removeAction(action);optionsToolbar->addAction(action);}moved=true;break;}if(moved)break;}if(!moved)optionsToolbar->addWidget(g_originalScanButton);g_originalScanButton->setVisible(true);}
+    if(!g_invisibleWindowsLabel){g_invisibleWindowsLabel=new QLabel(QStringLiteral("Invisible Windows Open: 0"),optionsToolbar);g_invisibleWindowsLabel->setObjectName(QStringLiteral("aipsInvisibleWindowsOpen"));g_invisibleWindowsLabel->setToolTip(QStringLiteral("Active hidden Edge renderers capturing hosted-page icons and previews."));optionsToolbar->addWidget(g_invisibleWindowsLabel);}
     g_showOfflineToggle=new QCheckBox(QStringLiteral("Show offline devices"),optionsToolbar);g_showOfflineToggle->setObjectName(QStringLiteral("aipsShowOffline"));g_showOfflineToggle->setChecked(g_showOfflineDevices.load());optionsToolbar->addWidget(g_showOfflineToggle);
+    if(!g_clearScanButton){auto* clearButton=new QPushButton(QStringLiteral("Clear"),optionsToolbar);clearButton->setObjectName(QStringLiteral("aipsClearScanData"));clearButton->setToolTip(QStringLiteral("Clear the current scan data and diagram."));optionsToolbar->addWidget(clearButton);g_clearScanButton=clearButton;QObject::connect(clearButton,&QPushButton::clicked,clearButton,[](){ClearScanData();});}
+    auto* overlapLabel=new QLabel(QStringLiteral("Overlap scans"),optionsToolbar);overlapLabel->setObjectName(QStringLiteral("aipsOverlapScansLabel"));overlapLabel->setToolTip(QStringLiteral("Retry device-name discovery for devices that still have no reported name."));optionsToolbar->addWidget(overlapLabel);g_overlapScansInput=new QSpinBox(optionsToolbar);g_overlapScansInput->setObjectName(QStringLiteral("aipsOverlapScans"));g_overlapScansInput->setRange(1,10);g_overlapScansInput->setValue((int)g_nameOverlapAttempts.load());g_overlapScansInput->setFixedWidth(56);g_overlapScansInput->setToolTip(QStringLiteral("Name-discovery passes per unnamed device. Devices with a name stop retrying immediately."));optionsToolbar->addWidget(g_overlapScansInput);QObject::connect(g_overlapScansInput,static_cast<void (QSpinBox::*)(int)>(&QSpinBox::valueChanged),g_overlapScansInput,[](int value){unsigned attempts=(unsigned)std::max(1,std::min(10,value));g_nameOverlapAttempts=attempts;QSettings settings(QStringLiteral("Advanced IP Scanner"),QStringLiteral("Advanced IP Scanner Extended"));settings.setValue(QStringLiteral("Scan/nameOverlapAttempts"),(int)attempts);});
     if(g_originalPauseButton)g_pauseButton=g_originalPauseButton;else{auto* pause=new QToolButton(optionsToolbar);pause->setText(QStringLiteral("Pause"));pause->setObjectName(QStringLiteral("aipsPauseScan"));pause->setEnabled(false);optionsToolbar->addWidget(pause);g_pauseButton=pause;QObject::connect(pause,&QAbstractButton::clicked,pause,[](){ToggleScanPause();});}
     if(g_originalPauseButton){g_originalPauseButton->setEnabled(false);auto* filter=new PauseButtonFilter(g_mainWidget);g_originalPauseButton->installEventFilter(filter);}
     if(g_originalScanButton){auto* filter=new ScanButtonFilter(g_mainWidget);g_originalScanButton->installEventFilter(filter);}
     g_statusBar=g_mainWidget->findChild<QStatusBar*>();if(!g_statusBar){g_statusBar=g_mainWidget->statusBar();g_createdStatusBar=true;g_statusBar->hide();}
-    auto* resultsFooterTimer=new QTimer(g_mainWidget);resultsFooterTimer->setInterval(250);QObject::connect(resultsFooterTimer,&QTimer::timeout,g_mainWidget,[](){if(g_scanning.load())UpdateScanProgressUi(true);else UpdateResultsFooter();});resultsFooterTimer->start();
+    auto* resultsFooterTimer=new QTimer(g_mainWidget);resultsFooterTimer->setInterval(250);QObject::connect(resultsFooterTimer,&QTimer::timeout,g_mainWidget,[](){if(g_scanning.load())UpdateScanProgressUi(true);else UpdateResultsFooter();if(g_invisibleWindowsLabel)g_invisibleWindowsLabel->setText(QStringLiteral("Invisible Windows Open: %1").arg(g_invisibleWindowsOpen.load()));});resultsFooterTimer->start();
     const auto existingProgress=g_statusBar->findChildren<QProgressBar*>(QString(),Qt::FindChildrenRecursively);
     for(auto* bar:existingProgress)if(!g_scanProgressBar)g_scanProgressBar=bar;
-    if(!g_scanProgressBar){g_scanProgressBar=new QProgressBar(g_statusBar);g_scanProgressBar->setObjectName(QStringLiteral("aipsScanProgress"));g_scanProgressBar->setTextVisible(true);g_scanProgressBar->setFixedWidth(340);g_statusBar->addPermanentWidget(g_scanProgressBar);}
-    g_scanProgressBar->setTextVisible(true);g_scanProgressBar->setFixedWidth(340);g_scanProgressBar->setRange(0,100);g_scanProgressBar->setValue(0);g_scanProgressBar->setVisible(false);
+    if(!g_scanProgressWidget){g_scanProgressWidget=new QWidget(g_statusBar);g_scanProgressWidget->setObjectName(QStringLiteral("aipsScanProgressWidget"));auto* progressLayout=new QVBoxLayout(g_scanProgressWidget);progressLayout->setContentsMargins(2,1,2,1);progressLayout->setSpacing(1);g_scanProgressLabel=new QLabel(QStringLiteral("Ready"),g_scanProgressWidget);g_scanProgressLabel->setObjectName(QStringLiteral("aipsScanProgressLabel"));g_scanProgressBar=g_scanProgressBar?g_scanProgressBar:new QProgressBar(g_scanProgressWidget);g_scanProgressBar->setParent(g_scanProgressWidget);g_scanProgressBar->setObjectName(QStringLiteral("aipsScanProgress"));progressLayout->addWidget(g_scanProgressLabel);progressLayout->addWidget(g_scanProgressBar);g_scanProgressWidget->setFixedWidth(640);g_statusBar->addPermanentWidget(g_scanProgressWidget);}
+    g_scanProgressWidget->setMinimumHeight(34);g_scanProgressLabel->setMinimumHeight(14);g_statusBar->setMinimumHeight(36);g_scanProgressBar->setTextVisible(true);g_scanProgressBar->setFixedHeight(12);g_scanProgressBar->setRange(0,100);g_scanProgressBar->setValue(0);g_scanProgressWidget->setVisible(false);
     if(g_resultsView&&g_resultsView->model()){
         QAbstractItemModel* originalModel=g_resultsView->model();int originalColumns=originalModel->columnCount();
         g_servicesProxy=new AugmentedResultsModel(g_resultsView);g_servicesProxy->SetSource(originalModel);g_resultsSortProxy=new ResultsSortProxy(g_resultsView);g_resultsSortProxy->setSourceModel(g_servicesProxy);g_resultsSortProxy->setDynamicSortFilter(true);g_resultsView->setModel(g_resultsSortProxy);
-        if(auto* table=qobject_cast<QTableView*>(g_resultsView)){table->setColumnWidth(originalColumns,170);table->setColumnWidth(originalColumns+1,260);table->setSortingEnabled(true);table->horizontalHeader()->setSortIndicatorShown(true);int statusColumn=-1;for(int column=0;column<g_servicesProxy->columnCount();++column)if(IsResultsStatusHeader(g_servicesProxy->headerData(column,Qt::Horizontal,Qt::DisplayRole).toString().toUpper())){statusColumn=column;break;}if(statusColumn>=0){table->setItemDelegateForColumn(statusColumn,new StatusDotDelegate(table));table->sortByColumn(statusColumn,Qt::DescendingOrder);}}
-        else if(auto* tree=qobject_cast<QTreeView*>(g_resultsView)){tree->setColumnWidth(originalColumns,170);tree->setColumnWidth(originalColumns+1,260);tree->setSortingEnabled(true);int statusColumn=-1;for(int column=0;column<g_servicesProxy->columnCount();++column)if(IsResultsStatusHeader(g_servicesProxy->headerData(column,Qt::Horizontal,Qt::DisplayRole).toString().toUpper())){statusColumn=column;break;}if(statusColumn>=0){tree->setItemDelegateForColumn(statusColumn,new StatusDotDelegate(tree));tree->sortByColumn(statusColumn,Qt::DescendingOrder);}}
+        if(auto* table=qobject_cast<QTableView*>(g_resultsView)){table->setColumnWidth(originalColumns,170);table->setColumnWidth(originalColumns+1,108);table->setColumnWidth(originalColumns+2,260);table->setItemDelegateForColumn(originalColumns+1,new ExternalIconDelegate(table));table->setSortingEnabled(true);table->horizontalHeader()->setSortIndicatorShown(true);int statusColumn=-1;for(int column=0;column<g_servicesProxy->columnCount();++column)if(IsResultsStatusHeader(g_servicesProxy->headerData(column,Qt::Horizontal,Qt::DisplayRole).toString().toUpper())){statusColumn=column;break;}if(statusColumn>=0){table->setItemDelegateForColumn(statusColumn,new StatusDotDelegate(table));table->sortByColumn(statusColumn,Qt::DescendingOrder);}}
+        else if(auto* tree=qobject_cast<QTreeView*>(g_resultsView)){tree->setColumnWidth(originalColumns,170);tree->setColumnWidth(originalColumns+1,108);tree->setColumnWidth(originalColumns+2,260);tree->setItemDelegateForColumn(originalColumns+1,new ExternalIconDelegate(tree));tree->setSortingEnabled(true);int statusColumn=-1;for(int column=0;column<g_servicesProxy->columnCount();++column)if(IsResultsStatusHeader(g_servicesProxy->headerData(column,Qt::Horizontal,Qt::DisplayRole).toString().toUpper())){statusColumn=column;break;}if(statusColumn>=0){tree->setItemDelegateForColumn(statusColumn,new StatusDotDelegate(tree));tree->sortByColumn(statusColumn,Qt::DescendingOrder);}}
         QHeaderView* resultsHeader=nullptr;if(auto* table=qobject_cast<QTableView*>(g_resultsView))resultsHeader=table->horizontalHeader();else if(auto* tree=qobject_cast<QTreeView*>(g_resultsView))resultsHeader=tree->header();
         int commentsColumn=-1,operatingSystemColumn=-1;for(int column=0;column<g_servicesProxy->columnCount();++column){QString header=g_servicesProxy->headerData(column,Qt::Horizontal,Qt::DisplayRole).toString().trimmed().toUpper();if(header.contains(QStringLiteral("OPERATING"))||header==QStringLiteral("OS")){operatingSystemColumn=column;g_resultsView->setItemDelegateForColumn(column,new OperatingSystemIconDelegate(g_resultsView));}if(header==QStringLiteral("COMMENTS")||header==QStringLiteral("COMMENT"))commentsColumn=column;}
         if(operatingSystemColumn>=0){if(auto* table=qobject_cast<QTableView*>(g_resultsView))table->setColumnWidth(operatingSystemColumn,150);else if(auto* tree=qobject_cast<QTreeView*>(g_resultsView))tree->setColumnWidth(operatingSystemColumn,150);}
         if(resultsHeader&&commentsColumn>=0)resultsHeader->moveSection(resultsHeader->visualIndex(commentsColumn),resultsHeader->count()-1);
+        for(int column=0;column<g_servicesProxy->columnCount();++column)g_resultsView->setItemDelegateForColumn(column,new RouterDividerDelegate(g_resultsView->itemDelegateForColumn(column),g_resultsView));
         QObject::connect(g_resultsView,&QAbstractItemView::clicked,g_resultsView,[](const QModelIndex& index){if(!g_servicesProxy||!g_resultsSortProxy||!index.isValid()||index.column()!=g_servicesProxy->columnCount()-1)return;QModelIndex source=g_resultsSortProxy->mapToSource(index);QString ip=g_servicesProxy->IpForRow(source.row());if(ip.isEmpty())return;QRect rect=g_resultsView->visualRect(index);ShowDeviceActions(ip,g_resultsView->viewport()->mapToGlobal(rect.center()));});
+        g_resultsView->viewport()->setContextMenuPolicy(Qt::CustomContextMenu);QObject::connect(g_resultsView->viewport(),&QWidget::customContextMenuRequested,g_resultsView,[=](const QPoint& position){ShowExternalIconMenu(position,originalColumns+1);});
         g_resultsProxyRows=(unsigned)g_resultsSortProxy->rowCount();g_resultsProxyColumns=(unsigned)g_resultsSortProxy->columnCount();
     }
 
     QWidget* mapPage=new QWidget(g_mainTabs);auto* mapLayout=new QVBoxLayout(mapPage);auto* mapHeader=new QHBoxLayout();
-    g_statusLabel=new QLabel(QStringLiteral("Run a scan from the shared toolbar to discover devices and their details."),mapPage);g_statusLabel->setObjectName(QStringLiteral("aipsStatus"));g_newColoringToggle=new QCheckBox(QStringLiteral("New Coloring"),mapPage);g_newColoringToggle->setObjectName(QStringLiteral("aipsNewColoring"));g_newColoringToggle->setChecked(g_newColoring.load());auto* rebuildMapButton=new QPushButton(QStringLiteral("Rebuild diagram"),mapPage);rebuildMapButton->setObjectName(QStringLiteral("aipsRebuildMap"));auto* fitMapButton=new QPushButton(QStringLiteral("Fit map"),mapPage);fitMapButton->setObjectName(QStringLiteral("aipsFitMap"));mapHeader->addWidget(g_statusLabel,1);mapHeader->addWidget(g_newColoringToggle);mapHeader->addWidget(rebuildMapButton);mapHeader->addWidget(fitMapButton);mapLayout->addLayout(mapHeader);
+    g_statusLabel=new QLabel(QStringLiteral("Run a scan from the toolbar to discover devices and their details."),mapPage);g_statusLabel->setObjectName(QStringLiteral("aipsStatus"));g_newColoringToggle=new QCheckBox(QStringLiteral("New Coloring"),mapPage);g_newColoringToggle->setObjectName(QStringLiteral("aipsNewColoring"));g_newColoringToggle->setChecked(g_newColoring.load());auto* rebuildMapButton=new QPushButton(QStringLiteral("Rebuild diagram"),mapPage);rebuildMapButton->setObjectName(QStringLiteral("aipsRebuildMap"));auto* fitMapButton=new QPushButton(QStringLiteral("Fit map"),mapPage);fitMapButton->setObjectName(QStringLiteral("aipsFitMap"));mapHeader->addWidget(g_statusLabel,1);mapHeader->addWidget(g_newColoringToggle);mapHeader->addWidget(rebuildMapButton);mapHeader->addWidget(fitMapButton);mapLayout->addLayout(mapHeader);
     g_mapScene=new QGraphicsScene(mapPage);g_mapView=new ResponsiveMapView(g_mapScene,mapPage);g_mapView->setObjectName(QStringLiteral("aipsMapView"));g_mapView->setRenderHint(QPainter::Antialiasing,true);mapLayout->addWidget(g_mapView,1);
     g_mapTabIndex=g_mainTabs->addTab(mapPage,QStringLiteral("Network map"));
     QObject::connect(fitMapButton,&QPushButton::clicked,[=](){g_mapUserNavigated=false;RefreshMap();});
@@ -2336,7 +2557,7 @@ void BeginScan(const std::wstring& range) {
     bool expected=false;if(!g_scanning.compare_exchange_strong(expected,true))return;
     g_pauseRequested=false;g_pauseReplay=false;g_pauseCondition.notify_all();if(g_pauseButton){if(g_pauseButton!=g_originalPauseButton)g_pauseButton->setText(QStringLiteral("Pause"));g_pauseButton->setToolTip(QStringLiteral("Pause the current scan."));g_pauseButton->setChecked(false);g_pauseButton->setEnabled(true);}
     {std::lock_guard<std::mutex> lock(g_dataMutex);std::unordered_map<std::wstring,bool> existing;existing.reserve(g_devices.size()+last-first+1);
-        for(auto& device:g_devices){existing.emplace(device.ip,true);uint32_t host=IPv4Number(device.ip);if(host>=first&&host<=last){device.online=false;device.detailsScanned=false;device.portsScanned=false;device.ports.clear();device.pages.clear();device.shares.clear();device.sharedFiles.clear();}}
+        for(auto& device:g_devices){existing.emplace(device.ip,true);uint32_t host=IPv4Number(device.ip);if(host>=first&&host<=last){device.online=false;device.detailsScanned=false;device.portsScanned=false;device.ports.clear();device.pages.clear();device.shares.clear();device.sharedFiles.clear();if(g_optimizeSpeed.load())ClearOfflineDeviceDetails(device);}}
         for(uint32_t host=first;;++host){IN_ADDR address{};address.s_addr=htonl(host);std::wstring ip=IpToString(address);if(existing.find(ip)==existing.end()){Device offline;offline.ip=ip;offline.name=ip;offline.type=L"Network device";offline.online=false;offline.observed=false;g_devices.push_back(std::move(offline));}if(host==last||host==UINT32_MAX)break;}
         std::sort(g_devices.begin(),g_devices.end(),[](const Device&a,const Device&b){return IPv4Number(a.ip)<IPv4Number(b.ip);});g_scanRange=range;g_scanMessage=L"Scanning with Advanced IP Scanner's original engine…";}
     g_scanProgress=0;g_scanTotal=(unsigned)(last-first+1);g_scanPhase=1;PublishScanPhase(1,L"Discovering devices across the selected range",0,(unsigned)(last-first+1),first,last);if(g_statusLabel){std::lock_guard<std::mutex> lock(g_dataMutex);g_statusLabel->setText(Q(g_scanMessage));}UpdateScanProgressUi(true);
@@ -2356,7 +2577,8 @@ std::string DispatchBridge(const std::string& command) {
     if(command=="press_scan"||command.rfind("press_scan\t",0)==0){if(!g_originalScanButton)return "{\"accepted\":false,\"error\":\"The original Results Scan button was not found.\"}";std::wstring range=command.size()>11?Utf8ToWide(command.substr(11)):L"";if(!range.empty()){uint32_t first=0,last=0;if(!ParseScanRange(range,first,last))return "{\"accepted\":false,\"error\":\"Use an IPv4 CIDR /20 through /32 or an address range of up to 5,000 hosts.\"}";}auto* request=new BridgeCommand{"test_button",range};if(!PostMessageW(g_main,kBridgeMessage,0,(LPARAM)request)){delete request;return "{\"accepted\":false,\"error\":\"Scanner window is unavailable.\"}";}return "{\"accepted\":true}";}
     if(command.rfind("scan\t",0)==0){std::wstring range=Utf8ToWide(command.substr(5));uint32_t first=0,last=0;if(!ParseScanRange(range,first,last))return "{\"accepted\":false,\"error\":\"Use an IPv4 CIDR /20 through /32 or an address range of up to 5,000 hosts.\"}";auto* request=new BridgeCommand{"scan",range};if(!PostMessageW(g_main,kBridgeMessage,0,(LPARAM)request)){delete request;return "{\"accepted\":false,\"error\":\"Scanner window is unavailable.\"}";}return "{\"accepted\":true,\"range\":\""+JsonEscape(range)+"\"}";}
     if(command=="pause_scan"){if(!g_scanning.load())return "{\"accepted\":false,\"error\":\"No scan is running.\"}";auto* request=new BridgeCommand{"pause",L""};if(!PostMessageW(g_main,kBridgeMessage,0,(LPARAM)request)){delete request;return "{\"accepted\":false,\"error\":\"Scanner window is unavailable.\"}";}return "{\"accepted\":true}";}
-    if(command.rfind("save_json\t",0)==0||command.rfind("load_json\t",0)==0){bool save=command.rfind("save_json\t",0)==0;std::wstring path=Utf8ToWide(command.substr(10));if(path.empty())return "{\"accepted\":false,\"error\":\"A JSON file path is required.\"}";if(!save&&g_scanning.load())return "{\"accepted\":false,\"error\":\"Wait for the active scan before loading a saved scan.\"}";auto* request=new BridgeCommand{save?"save_json":"load_json",path};if(!PostMessageW(g_main,kBridgeMessage,0,(LPARAM)request)){delete request;return "{\"accepted\":false,\"error\":\"Scanner window is unavailable.\"}";}return "{\"accepted\":true}";}
+    if(command=="clear_scan_data"){if(g_scanning.load())return "{\"accepted\":false,\"error\":\"Wait for the active scan before clearing scan data.\"}";auto* request=new BridgeCommand{"clear",L""};if(!PostMessageW(g_main,kBridgeMessage,0,(LPARAM)request)){delete request;return "{\"accepted\":false,\"error\":\"Scanner window is unavailable.\"}";}return "{\"accepted\":true}";}
+    if(command.rfind("save_json\t",0)==0||command.rfind("load_json\t",0)==0){bool save=command.rfind("save_json\t",0)==0;std::wstring path=Utf8ToWide(command.substr(10));if(path.empty())return "{\"accepted\":false,\"error\":\"A scan file path is required.\"}";if(!save&&g_scanning.load())return "{\"accepted\":false,\"error\":\"Wait for the active scan before loading a saved scan.\"}";auto* request=new BridgeCommand{save?"save_json":"load_json",path};if(!PostMessageW(g_main,kBridgeMessage,0,(LPARAM)request)){delete request;return "{\"accepted\":false,\"error\":\"Scanner window is unavailable.\"}";}return "{\"accepted\":true}";}
     if(command.rfind("map_move\t",0)==0){std::wstring argument=Utf8ToWide(command.substr(9));if(argument.empty())return "{\"accepted\":false,\"error\":\"A node id and coordinates are required.\"}";size_t separator=argument.find(L'\t');std::wstring nodeId=separator==std::wstring::npos?argument:argument.substr(0,separator);if(nodeId.rfind(L"page:",0)==0)return "{\"accepted\":false,\"error\":\"Hosted-page cards follow their device or router.\"}";auto* request=new BridgeCommand{"map_move",argument};if(!PostMessageW(g_main,kBridgeMessage,0,(LPARAM)request)){delete request;return "{\"accepted\":false,\"error\":\"Scanner window is unavailable.\"}";}return "{\"accepted\":true}";}
     if(command=="map_fit"){auto* request=new BridgeCommand{"map_fit",L""};if(!PostMessageW(g_main,kBridgeMessage,0,(LPARAM)request)){delete request;return "{\"accepted\":false,\"error\":\"Scanner window is unavailable.\"}";}return "{\"accepted\":true}";}
     if(command.rfind("tab\t",0)==0){std::wstring tab=Utf8ToWide(command.substr(4));auto* request=new BridgeCommand{"tab",tab};if(!PostMessageW(g_main,kBridgeMessage,0,(LPARAM)request)){delete request;return "{\"accepted\":false}";}return "{\"accepted\":true}";}
@@ -2376,8 +2598,8 @@ DWORD WINAPI PipeServer(void*) {
 
 LRESULT CALLBACK MainWindowProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
     if(msg==kInstallMessage){InstallQtTabs();return 0;}
-    if(msg==kBridgeMessage){std::unique_ptr<BridgeCommand> request(reinterpret_cast<BridgeCommand*>(lp));if(request->action=="scan"){std::wstring originalRange=request->argument.find(L'/')==std::wstring::npos?request->argument:ToOriginalRange(request->argument);if(g_rangeEdit&&!originalRange.empty())g_rangeEdit->setText(Q(originalRange));BeginScan(request->argument);}else if(request->action=="test_button"){g_mcpScanRangeOverride=request->argument;ExerciseScanButtonInput();g_mcpScanRangeOverride.clear();}else if(request->action=="pause")ToggleScanPause();else if(request->action=="save_json"||request->action=="load_json"){g_mcpFilePath=request->argument;if(request->action=="save_json")SaveScan();else LoadScan();g_mcpFilePath.clear();}else if(request->action=="tab"&&g_mainTabs){QString name=Q(request->argument);for(int i=0;i<g_mainTabs->count();++i)if(g_mainTabs->tabText(i).compare(name,Qt::CaseInsensitive)==0)g_mainTabs->setCurrentIndex(i);}else if(request->action=="router")StartRouterCheck();else if(request->action=="map_move"){std::wistringstream args(request->argument);std::wstring nodeId;double x=0,y=0;if(args>>nodeId>>x>>y)MoveMapNode(Q(nodeId),QPointF(x,y));}else if(request->action=="map_fit"){g_mapUserNavigated=false;RefreshMap();}return 0;}
-    if(msg==kHostedPreviewReadyMessage){std::unique_ptr<std::wstring> key(reinterpret_cast<std::wstring*>(lp));if(key){HostedPageMetadata metadata;{std::lock_guard<std::mutex> lock(g_dataMutex);auto found=g_hostedPageMetadata.find(*key);if(found!=g_hostedPageMetadata.end())metadata=found->second;}auto cards=g_mapHostedPageCards.find(*key);if(cards!=g_mapHostedPageCards.end()){QString title=Q(metadata.title);for(auto* card:cards->second)if(card)card->UpdateHostedPagePreview(title,metadata.preview,metadata.icon);if(g_mapView)g_mapView->viewport()->update();}RefreshRouterPage();}return 0;}
+    if(msg==kBridgeMessage){std::unique_ptr<BridgeCommand> request(reinterpret_cast<BridgeCommand*>(lp));if(request->action=="scan"){std::wstring originalRange=request->argument.find(L'/')==std::wstring::npos?request->argument:ToOriginalRange(request->argument);if(g_rangeEdit&&!originalRange.empty())g_rangeEdit->setText(Q(originalRange));BeginScan(request->argument);}else if(request->action=="test_button"){g_mcpScanRangeOverride=request->argument;ExerciseScanButtonInput();g_mcpScanRangeOverride.clear();}else if(request->action=="pause")ToggleScanPause();else if(request->action=="clear")ClearScanData();else if(request->action=="save_json"||request->action=="load_json"){g_mcpFilePath=request->argument;if(request->action=="save_json")SaveScan();else LoadScan();g_mcpFilePath.clear();}else if(request->action=="tab"&&g_mainTabs){QString name=Q(request->argument);for(int i=0;i<g_mainTabs->count();++i)if(g_mainTabs->tabText(i).compare(name,Qt::CaseInsensitive)==0)g_mainTabs->setCurrentIndex(i);}else if(request->action=="router")StartRouterCheck();else if(request->action=="map_move"){std::wistringstream args(request->argument);std::wstring nodeId;double x=0,y=0;if(args>>nodeId>>x>>y)MoveMapNode(Q(nodeId),QPointF(x,y));}else if(request->action=="map_fit"){g_mapUserNavigated=false;RefreshMap();}return 0;}
+    if(msg==kHostedPreviewReadyMessage){std::unique_ptr<std::wstring> key(reinterpret_cast<std::wstring*>(lp));if(key){HostedPageMetadata metadata;{std::lock_guard<std::mutex> lock(g_dataMutex);auto found=g_hostedPageMetadata.find(*key);if(found!=g_hostedPageMetadata.end())metadata=found->second;}auto cards=g_mapHostedPageCards.find(*key);if(cards!=g_mapHostedPageCards.end()){QString title=Q(metadata.title);for(auto* card:cards->second)if(card)card->UpdateHostedPagePreview(title,metadata.preview,metadata.icon);if(g_mapView)g_mapView->viewport()->update();}RefreshRouterPage();RefreshTable();}return 0;}
     if(msg==kDevicesChangedMessage){if(!g_deviceRefreshPending.exchange(true))QTimer::singleShot(120,g_mainWidget,[](){g_deviceRefreshPending=false;RefreshTable();if(g_mapScene&&g_mainTabs&&g_mainTabs->currentIndex()==g_mapTabIndex){if(g_scanning.load())RefreshMapDuringScan();else RefreshMap();}});return 0;}
     if(msg==kScanFinishedMessage){g_deviceRefreshPending=false;if(g_pauseButton){if(g_pauseButton!=g_originalPauseButton)g_pauseButton->setText(QStringLiteral("Pause"));g_pauseButton->setChecked(false);g_pauseButton->setEnabled(false);g_pauseButton->setToolTip(QStringLiteral("Pause the current scan."));}RefreshTable();if(g_mapScene&&g_mainTabs&&g_mainTabs->currentIndex()==g_mapTabIndex){g_mapUserNavigated=false;RefreshMap();}UpdateScanProgressUi(false);ShowCompletedProgressUi();if(g_statusLabel){std::lock_guard<std::mutex> lock(g_dataMutex);g_statusLabel->setText(Q(g_scanMessage));}return 0;}
     if(msg==kScanStatusMessage){if(g_statusLabel){std::lock_guard<std::mutex> lock(g_dataMutex);g_statusLabel->setText(Q(g_scanMessage));}UpdateScanProgressUi(true);return 0;}

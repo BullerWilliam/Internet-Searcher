@@ -41,7 +41,7 @@ try {
         '/link', '/nologo', '/MACHINE:X86', '/SUBSYSTEM:WINDOWS',
         "/OUT:$nativeOut\AIPSInsightsQt.dll", "/IMPLIB:$nativeOut\AIPSInsightsQt.lib", "/DEF:$moduleDef",
         (Join-Path $qtDevKit 'exports\Qt5Core.lib'), (Join-Path $qtDevKit 'exports\Qt5Gui.lib'), (Join-Path $qtDevKit 'exports\Qt5Widgets.lib'),
-        'Comctl32.lib', 'Iphlpapi.lib', 'Ws2_32.lib', 'Winhttp.lib', 'Dnsapi.lib', 'Crypt32.lib', 'User32.lib', 'Gdi32.lib'
+        'Comctl32.lib', 'Iphlpapi.lib', 'Ws2_32.lib', 'Winhttp.lib', 'Dnsapi.lib', 'Crypt32.lib', 'Ole32.lib', 'Windowscodecs.lib', 'User32.lib', 'Gdi32.lib'
     )
     $clLine = ($compilerArgs | ForEach-Object { '"' + $_.Replace('"', '\"') + '"' }) -join ' '
     $line = '"' + $vsDevCmd + '" -arch=x86 -host_arch=x64 >nul && cl ' + $clLine
