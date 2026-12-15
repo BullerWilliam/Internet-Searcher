@@ -161,7 +161,6 @@ std::atomic<bool> g_upnpDiscovery{true},g_mdnsDiscovery{true},g_wsdDiscovery{tru
 std::atomic<bool> g_hostnameDiscovery{true},g_hostedPageScan{true},g_sharedFolderScan{true},g_printerMetadataScan{true};
 std::atomic<bool> g_routerMetadataScan{true},g_pagePreviewCapture{true},g_pauseRequested{false};
 std::atomic<bool> g_newColoring{false};
-std::atomic<unsigned> g_nameOverlapAttempts{1};
 std::atomic<bool> g_nameDns{true},g_nameNetbios{true},g_nameLlmnr{true},g_nameMdns{true},g_nameSnmp{true},g_nameSmb{true},g_nameBanners{true};
 std::mutex g_pauseMutex;
 std::condition_variable g_pauseCondition;
@@ -236,7 +235,6 @@ QAbstractButton* g_cMaskButton = nullptr;
 QAbstractButton* g_pauseButton = nullptr;
 QAbstractButton* g_originalPauseButton = nullptr;
 QPushButton* g_clearScanButton = nullptr;
-QSpinBox* g_overlapScansInput = nullptr;
 QToolBar* g_optionsToolbar = nullptr;
 QCheckBox* g_showOfflineToggle = nullptr;
 std::wstring g_originalScanButtonText, g_originalScanButtonName, g_originalRangeControlName, g_originalRangeControlText;
@@ -782,9 +780,19 @@ std::vector<unsigned short> ProbeOpenPorts(IN_ADDR address) {
         if(error==WSAEWOULDBLOCK||error==WSAEINPROGRESS||error==WSAEALREADY){FD_SET(s,&writes);pending.push_back({s,port});}
         else closesocket(s);
     }
-    if(!pending.empty()) {
-        timeval tv{0,180000}; int ready=select(0,nullptr,&writes,nullptr,&tv);
-        if(ready>0)for(const auto& p:pending)if(FD_ISSET(p.socket,&writes)){int e=1,n=sizeof(e);if(getsockopt(p.socket,SOL_SOCKET,SO_ERROR,reinterpret_cast<char*>(&e),&n)==0&&e==0)open.push_back(p.port);}
+    const ULONGLONG deadline=GetTickCount64()+1500;
+    while(!pending.empty()) {
+        ULONGLONG now=GetTickCount64();if(now>=deadline)break;
+        FD_ZERO(&writes);for(const auto& p:pending)FD_SET(p.socket,&writes);
+        ULONGLONG remaining=deadline-now;timeval tv{(long)(remaining/1000),(long)((remaining%1000)*1000)};
+        int ready=select(0,nullptr,&writes,nullptr,&tv);if(ready<=0)break;
+        std::vector<Probe> stillPending;stillPending.reserve(pending.size());
+        for(const auto& p:pending){
+            if(!FD_ISSET(p.socket,&writes)){stillPending.push_back(p);continue;}
+            int e=1,n=sizeof(e);if(getsockopt(p.socket,SOL_SOCKET,SO_ERROR,reinterpret_cast<char*>(&e),&n)==0&&e==0)open.push_back(p.port);
+            closesocket(p.socket);
+        }
+        pending=std::move(stillPending);
     }
     for(const auto& p:pending)closesocket(p.socket);std::sort(open.begin(),open.end());return open;
 }
@@ -1035,9 +1043,9 @@ bool RunOriginalConsoleScanBatch(const std::wstring& inputRange,std::vector<Devi
     if(!CreateProcessW(console.c_str(),mutableCommand.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,folder.c_str(),&startup,&process)){
         error=L"Could not start Advanced IP Scanner's original console engine.";return false;
     }
-    // Keep the original two-minute allowance so slow subnet batches can finish and return devices.
-    DWORD wait=WaitForSingleObject(process.hProcess,120000);
-    if(wait!=WAIT_OBJECT_0){TerminateProcess(process.hProcess,1);WaitForSingleObject(process.hProcess,2000);CloseHandle(process.hThread);CloseHandle(process.hProcess);DeleteFileW(output.c_str());error=L"The original scanner timed out after 120 seconds for range "+range+L".";return false;}
+    // Let the original engine finish its range batch without a fixed wall-clock cutoff.
+    DWORD wait=WaitForSingleObject(process.hProcess,INFINITE);
+    if(wait!=WAIT_OBJECT_0){TerminateProcess(process.hProcess,1);WaitForSingleObject(process.hProcess,2000);CloseHandle(process.hThread);CloseHandle(process.hProcess);DeleteFileW(output.c_str());error=L"Could not wait for the original scanner to finish range "+range+L".";return false;}
     DWORD exitCode=1;GetExitCodeProcess(process.hProcess,&exitCode);CloseHandle(process.hThread);CloseHandle(process.hProcess);
     HANDLE file=CreateFileW(output.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
     if(file==INVALID_HANDLE_VALUE){error=exitCode==0?L"The original scanner returned no result file.":L"The original scanner failed.";return false;}
@@ -1107,12 +1115,19 @@ void EnrichDevice(Device& device) {
     if(!device.online){if(g_optimizeSpeed.load())ClearOfflineDeviceDetails(device);return;}
     IN_ADDR address{};if(InetPtonW(AF_INET,device.ip.c_str(),&address)!=1)return;
     if(!device.portsScanned){if(!ConfiguredPorts().empty())device.ports=ProbeOpenPorts(address);device.portsScanned=true;}
-    if(g_hostnameDiscovery.load()&&IsInferredName(device)){unsigned attempts=std::max(1u,std::min(10u,g_nameOverlapAttempts.load()));for(unsigned attempt=0;attempt<attempts&&IsInferredName(device);++attempt){std::wstring resolved=ResolveDeviceName(address,device.ports,HasPort(device,445)||HasPort(device,139));if(!resolved.empty()&&IsValidDeviceName(resolved))device.name=Trim(resolved);if(g_nameBanners.load()&&IsInferredName(device)){resolved=BannerHostName(address,device.ports);if(!resolved.empty()&&IsValidDeviceName(resolved))device.name=Trim(resolved);}}}
     if(device.vendor.empty()&&!device.mac.empty()){
         unsigned char mac[6]{};unsigned int b[6]{};
         if(swscanf_s(device.mac.c_str(),L"%x:%x:%x:%x:%x:%x",&b[0],&b[1],&b[2],&b[3],&b[4],&b[5])==6){for(int i=0;i<6;++i)mac[i]=(unsigned char)b[i];device.vendor=LookupVendor(mac,6);}
     }
-    if(g_hostedPageScan.load()||g_sharedFolderScan.load()||g_printerMetadataScan.load())InspectDeviceDetails(device);device.type=InferDeviceType(device);device.online=true;device.detailsScanned=true;
+    if(g_hostedPageScan.load()||g_sharedFolderScan.load()||g_printerMetadataScan.load())InspectDeviceDetails(device);
+    device.type=InferDeviceType(device);device.online=true;device.detailsScanned=true;
+}
+void ResolveDeviceNameOnce(Device& device) {
+    if(!g_hostnameDiscovery.load()||!device.online||!IsInferredName(device))return;
+    IN_ADDR address{};if(InetPtonW(AF_INET,device.ip.c_str(),&address)!=1)return;
+    std::wstring resolved=ResolveDeviceName(address,device.ports,HasPort(device,445)||HasPort(device,139));
+    if(resolved.empty()&&g_nameBanners.load())resolved=BannerHostName(address,device.ports);
+    if(!resolved.empty()&&IsValidDeviceName(resolved))device.name=Trim(resolved);
 }
 void DiscoverHostsQuickly(uint32_t first,uint32_t last) {
     std::atomic<uint32_t> next{first};const unsigned workers=128;std::vector<std::thread> threads;threads.reserve(workers);
@@ -1122,7 +1137,7 @@ void DiscoverHostsQuickly(uint32_t first,uint32_t last) {
             uint32_t host=next.fetch_add(1);if(host>last)break;IN_ADDR address{};address.s_addr=htonl(host);unsigned char ttl=0;bool present=false;
             std::wstring reportedName;
             for(;;){while(PauseGate()){}ttl=0;bool pinged=g_icmpDiscovery.load()&&PingHost(address,icmp,&ttl);present=pinged||(g_tcpPresenceDiscovery.load()&&ProbePresencePorts(address));
-                if(!present&&g_udpDiscovery.load()){reportedName=NetbiosName(address,40);present=!reportedName.empty();if(!present){reportedName=SnmpSystemName(address,false,40);present=!reportedName.empty();}if(!present)present=ProbeDnsResponder(address,35);if(!present)present=ProbeNtpResponder(address,35);}
+                if(!present&&g_udpDiscovery.load()){reportedName=NetbiosName(address);present=!reportedName.empty();if(!present){reportedName=SnmpSystemName(address);present=!reportedName.empty();}if(!present)present=ProbeDnsResponder(address);if(!present)present=ProbeNtpResponder(address);}
                 if(!g_pauseRequested.load())break;}
             if(present){Device device;device.ip=IpToString(address);device.name=reportedName.empty()?device.ip:reportedName;device.online=true;device.observed=true;device.ttl=ttl;device.type=InferDeviceType(device);
                 MergeDiscoveredDevices({device});PostMessageW(g_main,kDevicesChangedMessage,0,0);}
@@ -1191,15 +1206,33 @@ bool RunOriginalConsoleScan(const std::wstring& cidr,std::wstring& error) {
         for(const auto& device:g_devices){IN_ADDR address{};if(!device.online||device.detailsScanned||InetPtonW(AF_INET,device.ip.c_str(),&address)!=1)continue;uint32_t host=ntohl(address.S_un.S_addr);if(host>=first&&host<=last)discovered.push_back(device);}
     }
     std::sort(discovered.begin(),discovered.end(),[](const Device& a,const Device& b){return a.ip<b.ip;});
-    const unsigned detailTotal=(unsigned)std::max<size_t>(1,discovered.size());PublishScanPhase(2,L"Checking device names, services, shared folders and hosted pages",0,detailTotal,first,last);
+    const unsigned detailTotal=(unsigned)std::max<size_t>(1,discovered.size());PublishScanPhase(2,L"Checking services, shared folders and hosted pages",0,detailTotal,first,last);
     std::atomic<size_t> nextDetail{0};std::atomic<unsigned> completedDetails{0};unsigned detailWorkers=(unsigned)std::min<size_t>(32,discovered.size());std::vector<std::thread> detailThreads;detailThreads.reserve(detailWorkers);
     for(unsigned worker=0;worker<detailWorkers;++worker)detailThreads.emplace_back([&](){
         for(;;){size_t index=nextDetail.fetch_add(1);if(index>=discovered.size())break;while(PauseGate()){}Device details=discovered[index];EnrichDevice(details);if(g_pauseRequested.load()){while(PauseGate()){}details=discovered[index];EnrichDevice(details);}MergeDiscoveredDevices({details});PostMessageW(g_main,kDevicesChangedMessage,0,0);
-            unsigned done=++completedDetails;unsigned stride=std::max(1u,detailTotal/80u);if(done%stride==0||done>=detailTotal)PublishScanPhase(2,L"Checking device names, services, shared folders and hosted pages",done,detailTotal,first,last);
+            unsigned done=++completedDetails;unsigned stride=std::max(1u,detailTotal/80u);if(done%stride==0||done>=detailTotal)PublishScanPhase(2,L"Checking services, shared folders and hosted pages",done,detailTotal,first,last);
         }
     });
     for(auto& worker:detailThreads)worker.join();
     if(discovered.empty())PublishScanPhase(2,L"Device details complete (no online devices)",1,1,first,last);
+    else {
+        PublishScanPhase(2,L"Device details complete",detailTotal,detailTotal,first,last);
+        if(g_hostnameDiscovery.load()){
+        std::vector<Device> unnamed;
+        {
+            std::lock_guard<std::mutex> lock(g_dataMutex);
+            for(const auto& device:g_devices){IN_ADDR address{};if(!device.online||!IsInferredName(device)||InetPtonW(AF_INET,device.ip.c_str(),&address)!=1)continue;uint32_t host=ntohl(address.S_un.S_addr);if(host>=first&&host<=last)unnamed.push_back(device);}
+        }
+        if(!unnamed.empty()){
+            const unsigned nameTotal=(unsigned)unnamed.size();PublishScanPhase(2,L"Resolving device names",0,nameTotal,first,last);
+            std::atomic<size_t> nextName{0};std::atomic<unsigned> completedNames{0};unsigned nameWorkers=(unsigned)std::min<size_t>(8,unnamed.size());std::vector<std::thread> nameThreads;nameThreads.reserve(nameWorkers);
+            for(unsigned worker=0;worker<nameWorkers;++worker)nameThreads.emplace_back([&](){
+                for(;;){size_t index=nextName.fetch_add(1);if(index>=unnamed.size())break;while(PauseGate()){}Device named=unnamed[index];ResolveDeviceNameOnce(named);if(!IsInferredName(named)){MergeDiscoveredDevices({named});PostMessageW(g_main,kDevicesChangedMessage,0,0);}unsigned done=++completedNames;PublishScanPhase(2,L"Resolving device names",done,nameTotal,first,last);}
+            });
+            for(auto& worker:nameThreads)worker.join();
+        }
+        }
+    }
     PublishScanPhase(3,L"Checking router response, metadata and hosted pages",0,1,first,last);while(g_routerChecking.load()){while(PauseGate()){}Sleep(25);}bool expectedRouter=false;if(g_routerChecking.compare_exchange_strong(expectedRouter,true)){CheckRouter();g_routerChecking=false;PostMessageW(g_main,kRouterFinishedMessage,0,0);}PublishScanPhase(3,L"Router check complete",1,1,first,last);
     return anySuccess.load();
 }
@@ -1212,7 +1245,7 @@ std::string StateJson() {
     std::string out="{\"running\":";out+=(g_scanning.load()?"true":"false");out+=",\"ready\":";out+=(g_extensionReady.load()?"true":"false");
     out+=",\"range\":\""+JsonEscape(currentRange)+"\",\"localIp\":\""+JsonEscape(g_network.localText)+"\",\"gateway\":\""+JsonEscape(g_network.gatewayText)+"\",\"currentTab\":\""+JsonEscape(g_uiTab.toStdWString())+"\",\"scanButtonHooked\":";out+=(g_originalScanButton?"true":"false");
     out+=",\"scanButtonText\":\""+JsonEscape(g_originalScanButtonText)+"\",\"scanButtonObjectName\":\""+JsonEscape(g_originalScanButtonName)+"\",\"rangeControlText\":\""+JsonEscape(g_originalRangeControlText)+"\",\"rangeControlObjectName\":\""+JsonEscape(g_originalRangeControlName)+"\"";
-    out+=",\"scanButtonCurrentText\":\""+JsonEscape(g_scanButtonUiText)+"\",\"scanUiActive\":";out+=(g_scanUiActive.load()?"true":"false");out+=",\"bottomProgressVisible\":";out+=(g_bottomProgressVisible.load()?"true":"false");out+=",\"bottomProgressValue\":"+std::to_string(g_bottomProgressValue.load())+",\"bottomProgressMaximum\":"+std::to_string(g_bottomProgressMaximum.load())+",\"invisibleWindowsOpen\":"+std::to_string(g_invisibleWindowsOpen.load())+",\"overlapScanAttempts\":"+std::to_string(g_nameOverlapAttempts.load());
+    out+=",\"scanButtonCurrentText\":\""+JsonEscape(g_scanButtonUiText)+"\",\"scanUiActive\":";out+=(g_scanUiActive.load()?"true":"false");out+=",\"bottomProgressVisible\":";out+=(g_bottomProgressVisible.load()?"true":"false");out+=",\"bottomProgressValue\":"+std::to_string(g_bottomProgressValue.load())+",\"bottomProgressMaximum\":"+std::to_string(g_bottomProgressMaximum.load())+",\"invisibleWindowsOpen\":"+std::to_string(g_invisibleWindowsOpen.load());
     out+=",\"resultsViewClass\":\""+JsonEscape(g_resultsViewClass)+"\",\"resultsViewName\":\""+JsonEscape(g_resultsViewName)+"\",\"resultsViewAvailable\":";out+=(g_resultsViewAvailable.load()?"true":"false");out+=",\"sourceRows\":"+std::to_string(g_resultsSourceRows.load())+",\"resultsLastRow\":\""+JsonEscape(g_resultsLastRowPreview)+"\"";
     out+=",\"deviceCount\":"+std::to_string(g_devices.size())+",\"resultsRows\":"+std::to_string(g_resultsProxyRows.load())+",\"resultsColumns\":"+std::to_string(g_resultsProxyColumns.load())+",\"resultsViewVisible\":"+(g_resultsWidgetVisible.load()?"true":"false")+",\"resultsVisibleRows\":"+std::to_string(g_resultsVisibleRows.load())+",\"showOfflineDevices\":"+(g_showOfflineDevices.load()?"true":"false")+",\"ipSubnetSelected\":"+(g_useIpMask.load()?"true":"false")+",\"classCSelected\":"+(g_useClassC.load()?"true":"false")+",\"mapNodes\":"+std::to_string(g_mapNodeCount.load())+",\"mapConnectors\":"+std::to_string(g_mapConnectorCount.load())+",\"mapHostedPages\":"+std::to_string(g_mapPageCount.load())+",\"mapLockedNodes\":"+std::to_string(g_mapLockedNodeCount.load())+",\"mapPreviewReady\":"+std::to_string(previewReady)+",\"mapPreviewPending\":"+std::to_string(previewPending)+",\"mapLastMovedNode\":\""+JsonEscape(g_mapLastMovedNode)+"\",\"mapLastX\":"+std::to_string(g_mapLastX)+",\"mapLastY\":"+std::to_string(g_mapLastY)+",\"servicesChecked\":"+std::to_string(ConfiguredPorts().size())+",\"paused\":"+(g_pauseRequested.load()?"true":"false")+",\"progress\":"+std::to_string(g_scanProgress.load())+",\"total\":"+std::to_string(g_scanTotal.load())+",\"status\":\""+JsonEscape(status)+"\"}";
     return out;
@@ -2337,7 +2370,6 @@ void LoadScanPreferences() {
     read(QStringLiteral("hostname"),g_hostnameDiscovery);read(QStringLiteral("hostedPages"),g_hostedPageScan);read(QStringLiteral("sharedFolders"),g_sharedFolderScan);
     read(QStringLiteral("printerMetadata"),g_printerMetadataScan);read(QStringLiteral("routerMetadata"),g_routerMetadataScan);read(QStringLiteral("pagePreviews"),g_pagePreviewCapture);
     read(QStringLiteral("optimizeSpeed"),g_optimizeSpeed);
-    g_nameOverlapAttempts=(unsigned)std::max(1,std::min(10,settings.value(QStringLiteral("Scan/nameOverlapAttempts"),1).toInt()));
     read(QStringLiteral("dnsNames"),g_nameDns);read(QStringLiteral("netbiosNames"),g_nameNetbios);read(QStringLiteral("llmnrNames"),g_nameLlmnr);
     read(QStringLiteral("mdnsNames"),g_nameMdns);read(QStringLiteral("snmpNames"),g_nameSnmp);read(QStringLiteral("smbNames"),g_nameSmb);read(QStringLiteral("bannerNames"),g_nameBanners);
     g_showOfflineDevices=settings.value(QStringLiteral("Scan/showOfflineV2"),false).toBool();
@@ -2497,7 +2529,6 @@ void InstallQtTabs() {
     if(!g_invisibleWindowsLabel){g_invisibleWindowsLabel=new QLabel(QStringLiteral("Invisible Windows Open: 0"),optionsToolbar);g_invisibleWindowsLabel->setObjectName(QStringLiteral("aipsInvisibleWindowsOpen"));g_invisibleWindowsLabel->setToolTip(QStringLiteral("Active hidden Edge renderers capturing hosted-page icons and previews."));optionsToolbar->addWidget(g_invisibleWindowsLabel);}
     g_showOfflineToggle=new QCheckBox(QStringLiteral("Show offline devices"),optionsToolbar);g_showOfflineToggle->setObjectName(QStringLiteral("aipsShowOffline"));g_showOfflineToggle->setChecked(g_showOfflineDevices.load());optionsToolbar->addWidget(g_showOfflineToggle);
     if(!g_clearScanButton){auto* clearButton=new QPushButton(QStringLiteral("Clear"),optionsToolbar);clearButton->setObjectName(QStringLiteral("aipsClearScanData"));clearButton->setToolTip(QStringLiteral("Clear the current scan data and diagram."));optionsToolbar->addWidget(clearButton);g_clearScanButton=clearButton;QObject::connect(clearButton,&QPushButton::clicked,clearButton,[](){ClearScanData();});}
-    auto* overlapLabel=new QLabel(QStringLiteral("Overlap scans"),optionsToolbar);overlapLabel->setObjectName(QStringLiteral("aipsOverlapScansLabel"));overlapLabel->setToolTip(QStringLiteral("Retry device-name discovery for devices that still have no reported name."));optionsToolbar->addWidget(overlapLabel);g_overlapScansInput=new QSpinBox(optionsToolbar);g_overlapScansInput->setObjectName(QStringLiteral("aipsOverlapScans"));g_overlapScansInput->setRange(1,10);g_overlapScansInput->setValue((int)g_nameOverlapAttempts.load());g_overlapScansInput->setFixedWidth(56);g_overlapScansInput->setToolTip(QStringLiteral("Name-discovery passes per unnamed device. Devices with a name stop retrying immediately."));optionsToolbar->addWidget(g_overlapScansInput);QObject::connect(g_overlapScansInput,static_cast<void (QSpinBox::*)(int)>(&QSpinBox::valueChanged),g_overlapScansInput,[](int value){unsigned attempts=(unsigned)std::max(1,std::min(10,value));g_nameOverlapAttempts=attempts;QSettings settings(QStringLiteral("Advanced IP Scanner"),QStringLiteral("Advanced IP Scanner Extended"));settings.setValue(QStringLiteral("Scan/nameOverlapAttempts"),(int)attempts);});
     if(g_originalPauseButton)g_pauseButton=g_originalPauseButton;else{auto* pause=new QToolButton(optionsToolbar);pause->setText(QStringLiteral("Pause"));pause->setObjectName(QStringLiteral("aipsPauseScan"));pause->setEnabled(false);optionsToolbar->addWidget(pause);g_pauseButton=pause;QObject::connect(pause,&QAbstractButton::clicked,pause,[](){ToggleScanPause();});}
     if(g_originalPauseButton){g_originalPauseButton->setEnabled(false);auto* filter=new PauseButtonFilter(g_mainWidget);g_originalPauseButton->installEventFilter(filter);}
     if(g_originalScanButton){auto* filter=new ScanButtonFilter(g_mainWidget);g_originalScanButton->installEventFilter(filter);}
