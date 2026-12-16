@@ -2196,6 +2196,13 @@ bool PreviewIsBlank(const QImage& image) {
     for(int y=4;y<image.height();y+=8)for(int x=4;x<image.width();x+=8){QColor color=image.pixelColor(x,y);++samples;if(color.red()>246&&color.green()>246&&color.blue()>246)++light;if(color.red()<8&&color.green()<8&&color.blue()<8)++dark;if(!haveFirst){first=color;haveFirst=true;}else if(std::abs(color.red()-first.red())<3&&std::abs(color.green()-first.green())<3&&std::abs(color.blue()-first.blue())<3)++uniform;}
     return samples&&(light*1000u>samples*995u||dark*1000u>samples*995u||uniform*1000u>samples*995u);
 }
+bool PreviewMarkupLooksPending(const std::string& markup) {
+    if(markup.empty())return false;QString visible=QString::fromUtf8(markup.data(),(int)markup.size());
+    visible.remove(QRegularExpression(QStringLiteral("<(script|style)\\b[^>]*>.*?</\\1>"),QRegularExpression::CaseInsensitiveOption|QRegularExpression::DotMatchesEverythingOption));
+    visible.remove(QRegularExpression(QStringLiteral("<[^>]+>")));visible.replace(QStringLiteral("&nbsp;"),QStringLiteral(" "));visible=visible.simplified().toLower();
+    static const QRegularExpression pending(QStringLiteral("(?:^|\\s)(?:opening|loading|connecting|please wait)(?:\\s*\\.{2,}|\\s*…)?(?:$|\\s)"),QRegularExpression::CaseInsensitiveOption);
+    return pending.match(visible).hasMatch();
+}
 std::vector<unsigned char> HttpGetBytes(const std::wstring& url,std::wstring* finalUrlOut) {
     URL_COMPONENTSW parts{};parts.dwStructSize=sizeof(parts);wchar_t host[256]{},path[2048]{};parts.lpszHostName=host;parts.dwHostNameLength=_countof(host);parts.lpszUrlPath=path;parts.dwUrlPathLength=_countof(path);
     if(!WinHttpCrackUrl(url.c_str(),(DWORD)url.size(),0,&parts))return {};std::wstring hostText(host,parts.dwHostNameLength),pathText(path,parts.dwUrlPathLength);if(pathText.empty())pathText=L"/";if(parts.dwExtraInfoLength&&parts.lpszExtraInfo)pathText.append(parts.lpszExtraInfo,parts.dwExtraInfoLength);
@@ -2246,22 +2253,27 @@ QImage FetchFavicon(const std::wstring& url,const std::wstring& html) {
 QImage CaptureHostedPageImage(const std::wstring& url,const std::wstring& html,std::wstring& browserTitle) {
     const std::wstring edge=EdgeExecutable();if(edge.empty())return RenderHtmlFallback(html);
     QTemporaryDir temporary;if(!temporary.isValid())return RenderHtmlFallback(html);
-    const std::wstring folder=temporary.path().toStdWString(),profile=folder+L"\\profile",imagePath=folder+L"\\page.png";
+    const std::wstring folder=temporary.path().toStdWString();
     QString previewUrl=Q(url);QUrl previewNavigation(previewUrl);std::wstring documentTitle=XmlTag(html,L"title");
     if(previewNavigation.path().endsWith(QStringLiteral("/webpages/index.html"),Qt::CaseInsensitive)&&previewNavigation.fragment().isEmpty()&&IsGenericPageTitle(documentTitle)){previewNavigation.setFragment(QStringLiteral("/login"));previewUrl=previewNavigation.toString(QUrl::FullyEncoded);}
-    std::wstring command=QuoteArg(edge)+L" --headless=new --disable-extensions --disable-background-timer-throttling --disable-renderer-backgrounding --no-proxy-server --ignore-certificate-errors --hide-scrollbars --run-all-compositor-stages-before-draw --no-first-run --no-default-browser-check --window-size=1280,720 --force-device-scale-factor=1 --virtual-time-budget=15000 --dump-dom --screenshot="+QuoteArg(imagePath)+L" --user-data-dir="+QuoteArg(profile)+L" "+QuoteArg(previewUrl.toStdWString());
-    SECURITY_ATTRIBUTES security{};security.nLength=sizeof(security);security.bInheritHandle=TRUE;HANDLE domRead=nullptr,domWrite=nullptr;
-    if(!CreatePipe(&domRead,&domWrite,&security,0)){browserTitle=XmlTag(html,L"title");return RenderHtmlFallback(html);}SetHandleInformation(domRead,HANDLE_FLAG_INHERIT,0);
-    std::vector<wchar_t> mutableCommand(command.begin(),command.end());mutableCommand.push_back(0);STARTUPINFOW startup{};startup.cb=sizeof(startup);startup.dwFlags=STARTF_USESHOWWINDOW|STARTF_USESTDHANDLES;startup.wShowWindow=SW_HIDE;startup.hStdInput=GetStdHandle(STD_INPUT_HANDLE);startup.hStdOutput=domWrite;startup.hStdError=GetStdHandle(STD_ERROR_HANDLE);PROCESS_INFORMATION process{};
-      if(!CreateProcessW(edge.c_str(),mutableCommand.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW,nullptr,folder.c_str(),&startup,&process)){CloseHandle(domRead);CloseHandle(domWrite);browserTitle=XmlTag(html,L"title");return RenderHtmlFallback(html);}++g_invisibleWindowCount;{std::lock_guard<std::mutex> lock(g_activeScanProcessMutex);if(g_cancelRequested.load())TerminateProcess(process.hProcess,ERROR_CANCELLED);else g_activeScanProcesses.insert(process.hProcess);}CloseHandle(domWrite);domWrite=nullptr;
-    QImage preview;std::string domMarkup;ULONGLONG deadline=GetTickCount64()+25000;
-     while(GetTickCount64()<deadline&&!g_cancelRequested.load()){DWORD available=0;if(PeekNamedPipe(domRead,nullptr,0,nullptr,&available,nullptr)&&available){char chunk[8192];DWORD read=0;DWORD amount=std::min<DWORD>(available,(DWORD)sizeof(chunk));if(ReadFile(domRead,chunk,amount,&read,nullptr)&&read){if(domMarkup.size()<2*1024*1024)domMarkup.append(chunk,chunk+std::min<DWORD>(read,(DWORD)(2*1024*1024-domMarkup.size())));}}
-        QImage capture;if(preview.isNull()&&capture.load(QString::fromStdWString(imagePath))&&!capture.isNull())preview=std::move(capture);
-        if(WaitForSingleObject(process.hProcess,50)==WAIT_OBJECT_0){DWORD left=0;if(!PeekNamedPipe(domRead,nullptr,0,nullptr,&left,nullptr)||!left)break;}Sleep(25);
-    }
-    for(;;){DWORD available=0;if(!PeekNamedPipe(domRead,nullptr,0,nullptr,&available,nullptr)||!available)break;char chunk[8192];DWORD read=0;if(!ReadFile(domRead,chunk,std::min<DWORD>(available,(DWORD)sizeof(chunk)),&read,nullptr)||!read)break;if(domMarkup.size()<2*1024*1024)domMarkup.append(chunk,chunk+std::min<DWORD>(read,(DWORD)(2*1024*1024-domMarkup.size())));}
-     if(WaitForSingleObject(process.hProcess,0)!=WAIT_OBJECT_0){TerminateProcess(process.hProcess,g_cancelRequested.load()?ERROR_CANCELLED:0);WaitForSingleObject(process.hProcess,1000);}
-     {std::lock_guard<std::mutex> lock(g_activeScanProcessMutex);g_activeScanProcesses.erase(process.hProcess);}CloseHandle(domRead);CloseHandle(process.hThread);CloseHandle(process.hProcess);--g_invisibleWindowCount;QImage finalCapture;if(finalCapture.load(QString::fromStdWString(imagePath))&&!PreviewIsBlank(finalCapture))preview=std::move(finalCapture);
+    auto captureWithBudget=[&](unsigned budget,unsigned pass,QImage& image,std::string& domMarkup) {
+        const std::wstring profile=folder+L"\\profile-"+std::to_wstring(pass),imagePath=folder+L"\\page-"+std::to_wstring(pass)+L".png";
+        std::wstring command=QuoteArg(edge)+L" --headless=new --disable-extensions --disable-background-timer-throttling --disable-renderer-backgrounding --no-proxy-server --ignore-certificate-errors --hide-scrollbars --run-all-compositor-stages-before-draw --no-first-run --no-default-browser-check --window-size=1280,720 --force-device-scale-factor=1 --virtual-time-budget="+std::to_wstring(budget)+L" --dump-dom --screenshot="+QuoteArg(imagePath)+L" --user-data-dir="+QuoteArg(profile)+L" "+QuoteArg(previewUrl.toStdWString());
+        SECURITY_ATTRIBUTES security{};security.nLength=sizeof(security);security.bInheritHandle=TRUE;HANDLE domRead=nullptr,domWrite=nullptr;
+        if(!CreatePipe(&domRead,&domWrite,&security,0))return false;SetHandleInformation(domRead,HANDLE_FLAG_INHERIT,0);
+        std::vector<wchar_t> mutableCommand(command.begin(),command.end());mutableCommand.push_back(0);STARTUPINFOW startup{};startup.cb=sizeof(startup);startup.dwFlags=STARTF_USESHOWWINDOW|STARTF_USESTDHANDLES;startup.wShowWindow=SW_HIDE;startup.hStdInput=GetStdHandle(STD_INPUT_HANDLE);startup.hStdOutput=domWrite;startup.hStdError=GetStdHandle(STD_ERROR_HANDLE);PROCESS_INFORMATION process{};
+        if(!CreateProcessW(edge.c_str(),mutableCommand.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW,nullptr,folder.c_str(),&startup,&process)){CloseHandle(domRead);CloseHandle(domWrite);return false;}++g_invisibleWindowCount;{std::lock_guard<std::mutex> lock(g_activeScanProcessMutex);if(g_cancelRequested.load())TerminateProcess(process.hProcess,ERROR_CANCELLED);else g_activeScanProcesses.insert(process.hProcess);}CloseHandle(domWrite);domWrite=nullptr;
+        ULONGLONG deadline=GetTickCount64()+std::max<unsigned>(15000,budget+10000);
+        while(GetTickCount64()<deadline&&!g_cancelRequested.load()){DWORD available=0;if(PeekNamedPipe(domRead,nullptr,0,nullptr,&available,nullptr)&&available){char chunk[8192];DWORD read=0;DWORD amount=std::min<DWORD>(available,(DWORD)sizeof(chunk));if(ReadFile(domRead,chunk,amount,&read,nullptr)&&read&&domMarkup.size()<2*1024*1024)domMarkup.append(chunk,chunk+std::min<DWORD>(read,(DWORD)(2*1024*1024-domMarkup.size())));}
+            QImage capture;if(capture.load(QString::fromStdWString(imagePath))&&!PreviewIsBlank(capture))image=std::move(capture);
+            if(WaitForSingleObject(process.hProcess,50)==WAIT_OBJECT_0){DWORD left=0;if(!PeekNamedPipe(domRead,nullptr,0,nullptr,&left,nullptr)||!left)break;}Sleep(25);
+        }
+        for(;;){DWORD available=0;if(!PeekNamedPipe(domRead,nullptr,0,nullptr,&available,nullptr)||!available)break;char chunk[8192];DWORD read=0;if(!ReadFile(domRead,chunk,std::min<DWORD>(available,(DWORD)sizeof(chunk)),&read,nullptr)||!read)break;if(domMarkup.size()<2*1024*1024)domMarkup.append(chunk,chunk+std::min<DWORD>(read,(DWORD)(2*1024*1024-domMarkup.size())));}
+        if(WaitForSingleObject(process.hProcess,0)!=WAIT_OBJECT_0){TerminateProcess(process.hProcess,g_cancelRequested.load()?ERROR_CANCELLED:0);WaitForSingleObject(process.hProcess,1000);}
+        {std::lock_guard<std::mutex> lock(g_activeScanProcessMutex);g_activeScanProcesses.erase(process.hProcess);}CloseHandle(domRead);CloseHandle(process.hThread);CloseHandle(process.hProcess);--g_invisibleWindowCount;QImage finalCapture;if(finalCapture.load(QString::fromStdWString(imagePath))&&!PreviewIsBlank(finalCapture))image=std::move(finalCapture);return !image.isNull();
+    };
+    QImage preview;std::string domMarkup;captureWithBudget(5000,0,preview,domMarkup);
+    if(!g_cancelRequested.load()&&(PreviewIsBlank(preview)||PreviewMarkupLooksPending(domMarkup))){QImage retry;std::string retryMarkup;if(captureWithBudget(15000,1,retry,retryMarkup)){if(!PreviewIsBlank(retry))preview=std::move(retry);if(!retryMarkup.empty())domMarkup=std::move(retryMarkup);}}
     std::wstring renderedMarkup=Utf8ToWide(domMarkup);browserTitle=XmlTag(renderedMarkup,L"title");if(browserTitle.empty())browserTitle=XmlTag(html,L"title");
     if(!PreviewIsBlank(preview))return preview.scaled(QSize(480,270),Qt::KeepAspectRatio,Qt::SmoothTransformation);return RenderHtmlFallback(html);
 }
