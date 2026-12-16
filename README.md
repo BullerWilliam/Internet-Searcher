@@ -32,6 +32,8 @@ Each scan checks the gateway's MAC vendor, ping response time, UPnP identity fie
 
 The **Device-specific methods** settings add optional Lenovo and Smartboards checks to the existing discovery and service-detail probes. The standard discovery methods stay enabled, and these options do not add a second mDNS query. Lenovo checks probe Intel AMT/DASH TCP ports 664 and 16992–16995, read AMT WebUI paths `/`, `/index.htm`, and `/logon.htm` over available HTTP and HTTPS, and capture server and authentication headers plus WinRM metadata at `/wsman`. Smartboards checks probe the Prowise TCP/IP control port 4660, Reflect and casting ports 3689, 5297, 5298, 554, 7000, 7100, 7236, 7250, 8008, 8009, 8082, 8085, and 8443, inspect the Chromecast DIAL device description, and read AirPlay RTSP response headers. The port list follows Prowise's documented Reflect and casting requirements and its diagnostics checks. These methods do not send display-control or management commands and do not try credentials. Results depend on services being enabled, and Intel AMT WebUI pages can require administrator authentication.
 
+Scan settings are saved as they change and flushed again when the app closes. The scanner restores its last window position, size, and maximized state on the next launch using the current Windows user's settings.
+
 ### Build and launch
 
 Run `build.ps1` from this repository on Windows with .NET 10 and Visual Studio 2022 C++ Build Tools. The native extension targets the original Qt 5.6.3 runtime. The build script currently expects its matching header/import-library build cache at `%LOCALAPPDATA%\Temp\AIPSQtSource\qtbase`.
