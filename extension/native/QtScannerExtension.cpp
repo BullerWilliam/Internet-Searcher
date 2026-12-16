@@ -14,6 +14,7 @@
 #include <winhttp.h>
 #include <wincodec.h>
 #include <windns.h>
+#include <bluetoothapis.h>
 #include <lm.h>
 #include <wincrypt.h>
 #include <QtCore/QCoreApplication>
@@ -139,6 +140,7 @@
 #pragma comment(lib, "Ws2_32.lib")
 #pragma comment(lib, "Winhttp.lib")
 #pragma comment(lib, "Netapi32.lib")
+#pragma comment(lib, "Bthprops.lib")
 #pragma comment(lib, "Winspool.lib")
 #pragma comment(lib, "Shell32.lib")
 
@@ -164,6 +166,7 @@ std::mutex g_settingsMutex;
 std::set<unsigned short> g_enabledPorts(kPorts.begin(),kPorts.end());
 std::atomic<bool> g_useOriginalEngine{true},g_icmpDiscovery{true},g_tcpPresenceDiscovery{true};
 std::atomic<bool> g_upnpDiscovery{true},g_mdnsDiscovery{true},g_wsdDiscovery{true},g_udpDiscovery{true},g_arpDiscovery{true};
+std::atomic<bool> g_bluetoothScan{false};
 std::atomic<bool> g_hostnameDiscovery{true},g_hostedPageScan{true},g_sharedFolderScan{true},g_printerMetadataScan{true};
 std::atomic<bool> g_routerMetadataScan{true},g_pagePreviewCapture{true},g_pauseRequested{false};
 std::atomic<bool> g_connectionAutoPause{false},g_connectionAvailable{true};
@@ -218,6 +221,7 @@ struct Device {
     bool observed = true;
     bool detailsScanned = false;
     bool portsScanned = false;
+    bool bluetooth = false;
 };
 struct HostedPageMetadata {
     std::wstring title;
@@ -431,7 +435,8 @@ public:
         if(index.column()==sourceColumns+1){if(role==Qt::DisplayRole)return Q(ServicesText(device));if(role==Qt::ToolTipRole)return QStringLiteral("Click to open available services and hosted pages.");if(role==Qt::ForegroundRole)return QBrush(QColor(0,92,170));if(role==Qt::FontRole){QFont font;font.setUnderline(true);return font;}return QVariant();}
         if(index.column()==sourceColumns+2)return role==Qt::DecorationRole?ExternalIconData(Q(device.ip)):role==Qt::ToolTipRole?QVariant(QStringLiteral("Right-click to open a hosted page with a detected tab icon.")):QVariant();
         if(role==Qt::ToolTipRole) {
-            std::wstring details=L"Name: "+DisplayDeviceName(device)+(IsInferredName(device)?L" (not reported by the device)":L"")+L"\nIP: "+device.ip+L"\nType: "+InferDeviceType(device)+L"\nCompany: "+(device.vendor.empty()?L"Unknown":device.vendor)+L"\nModel: "+(device.model.empty()?L"Unknown":device.model)+L"\nServices: "+ServicesText(device);for(const auto& item:device.detailLines)details+=L"\n"+item;
+            std::wstring addressLabel=device.bluetooth?L"Bluetooth address: "+device.mac:L"IP: "+device.ip;
+            std::wstring details=L"Name: "+DisplayDeviceName(device)+(IsInferredName(device)?L" (not reported by the device)":L"")+L"\n"+addressLabel+L"\nType: "+InferDeviceType(device)+L"\nCompany: "+(device.vendor.empty()?L"Unknown":device.vendor)+L"\nModel: "+(device.model.empty()?L"Unknown":device.model)+L"\nServices: "+ServicesText(device);for(const auto& item:device.detailLines)details+=L"\n"+item;
             for(const auto& page:device.pages)details+=L"\nHosted page: "+page;
             for(const auto& share:device.shares)details+=L"\nShared folder: \\\\"+device.ip+L"\\"+share;
             return Q(details);
@@ -444,7 +449,7 @@ public:
         if(role!=Qt::DisplayRole)return QVariant();
         QString header=m_source?m_source->headerData(index.column(),Qt::Horizontal,Qt::DisplayRole).toString().toUpper():QString();
         if(header.contains(QStringLiteral("MAC")))return Q(device.mac);
-        if(header.contains(QStringLiteral("IP"))||header.contains(QStringLiteral("ADDRESS")))return Q(device.ip);
+        if(header.contains(QStringLiteral("IP"))||header.contains(QStringLiteral("ADDRESS")))return device.bluetooth?QString():Q(device.ip);
         if(header.contains(QStringLiteral("NAME"))||header.contains(QStringLiteral("DEVICE"))||header.contains(QStringLiteral("HOST")))return Q(DisplayDeviceName(device));
         if(header.contains(QStringLiteral("TYPE")))return Q(InferDeviceType(device));
         if(header.contains(QStringLiteral("OPERATING"))||header==QStringLiteral("OS"))return Q(DetectOperatingSystem(device));
@@ -826,6 +831,7 @@ bool IsInferredName(const Device& device) {
     return false;
 }
 std::wstring InferDeviceType(const Device& d) {
+    if(d.bluetooth)return L"Bluetooth device";
     if(d.ip==g_network.gatewayText)return L"Router / gateway";
     std::wstring identity=d.name+L" "+d.type+L" "+d.vendor;std::transform(identity.begin(),identity.end(),identity.begin(),towlower);
     if(identity.find(L"printer")!=std::wstring::npos||HasPort(d,515)||HasPort(d,631)||HasPort(d,9100))return L"Printer";
@@ -1311,6 +1317,44 @@ void DiscoverArpNeighbors(uint32_t first,uint32_t last) {
     }
     FreeMibTable(table);if(!devices.empty()){MergeDiscoveredDevices(devices);PostMessageW(g_main,kDevicesChangedMessage,0,0);}
 }
+std::wstring BluetoothAddressText(const BLUETOOTH_ADDRESS& address) {
+    const ULONGLONG value=address.ullLong;wchar_t text[18]{};
+    swprintf_s(text,L"%02X:%02X:%02X:%02X:%02X:%02X",
+        (unsigned)((value>>40)&0xff),(unsigned)((value>>32)&0xff),(unsigned)((value>>24)&0xff),
+        (unsigned)((value>>16)&0xff),(unsigned)((value>>8)&0xff),(unsigned)(value&0xff));
+    return text;
+}
+size_t DiscoverBluetoothDevices() {
+    if(!g_bluetoothScan.load()||g_cancelRequested.load())return 0;
+    BLUETOOTH_DEVICE_SEARCH_PARAMS search{};search.dwSize=sizeof(search);
+    search.fReturnAuthenticated=TRUE;search.fReturnRemembered=TRUE;search.fReturnUnknown=TRUE;search.fReturnConnected=TRUE;
+    search.fIssueInquiry=TRUE;search.cTimeoutMultiplier=4;
+    BLUETOOTH_DEVICE_INFO info{};info.dwSize=sizeof(info);
+    HBLUETOOTH_DEVICE_FIND find=BluetoothFindFirstDevice(&search,&info);if(!find)return 0;
+    size_t found=0;
+    do {
+        if(PauseOrCancelScan()||g_cancelRequested.load())break;
+        std::wstring mac=BluetoothAddressText(info.Address);
+        if(mac!=L"00:00:00:00:00:00") {
+            Device device;device.bluetooth=true;device.ip=L"BT:"+mac;device.mac=mac;device.type=L"Bluetooth device";
+            device.name=info.szName[0]?std::wstring(info.szName):L"Bluetooth device "+mac;
+            unsigned char macBytes[6]{};unsigned int parts[6]{};
+            if(swscanf_s(mac.c_str(),L"%x:%x:%x:%x:%x:%x",&parts[0],&parts[1],&parts[2],&parts[3],&parts[4],&parts[5])==6){for(int i=0;i<6;++i)macBytes[i]=(unsigned char)parts[i];device.vendor=LookupVendor(macBytes,6);}
+            FILETIME now{},seen{};SYSTEMTIME localNow{};GetLocalTime(&localNow);SystemTimeToFileTime(&localNow,&now);SystemTimeToFileTime(&info.stLastSeen,&seen);
+            const ULONGLONG nowTicks=((ULONGLONG)now.dwHighDateTime<<32)|now.dwLowDateTime;
+            const ULONGLONG seenTicks=((ULONGLONG)seen.dwHighDateTime<<32)|seen.dwLowDateTime;
+            const bool seenRecently=seenTicks&&nowTicks>=seenTicks&&(nowTicks-seenTicks)<=5ull*60ull*10000000ull;
+            device.online=info.fConnected||seenRecently;device.observed=true;device.detailsScanned=true;device.portsScanned=true;
+            device.detailLines.push_back(std::wstring(L"Bluetooth address: ")+mac);
+            device.detailLines.push_back(std::wstring(L"Connected: ")+(info.fConnected?L"Yes":L"No"));
+            if(info.ulClassofDevice){wchar_t classText[48]{};swprintf_s(classText,L"Bluetooth device class: 0x%06X",info.ulClassofDevice&0x00ffffff);device.detailLines.push_back(classText);}
+            if(!device.vendor.empty())device.detailLines.push_back(L"Manufacturer estimate from Bluetooth address: "+device.vendor);
+            MergeDiscoveredDevices({device});PostMessageW(g_main,kDevicesChangedMessage,0,0);++found;
+        }
+        info={};info.dwSize=sizeof(info);
+    } while(!g_cancelRequested.load()&&BluetoothFindNextDevice(find,&info));
+    BluetoothFindDeviceClose(find);return found;
+}
 void EnrichPendingDevices(uint32_t first,uint32_t last) {
     std::vector<Device> pending;
     {
@@ -1357,6 +1401,14 @@ bool RunOriginalConsoleScan(const std::wstring& cidr,std::wstring& error) {
     wsdDiscovery.join();
     if(g_cancelRequested.load()){error=L"Scan cancelled by user.";return false;}
     DiscoverArpNeighbors(first,last);
+    if(g_bluetoothScan.load()&&!g_cancelRequested.load()){
+        {std::lock_guard<std::mutex> lock(g_dataMutex);g_scanMessage=L"Step 1/3: Discovering nearby Bluetooth devices…";}
+        PostMessageW(g_main,kScanStatusMessage,0,0);
+        const size_t bluetoothFound=DiscoverBluetoothDevices();
+        if(g_cancelRequested.load()){error=L"Scan cancelled by user.";return false;}
+        {std::lock_guard<std::mutex> lock(g_dataMutex);g_scanMessage=L"Step 1/3: Bluetooth inquiry complete — "+std::to_wstring(bluetoothFound)+L" device records found.";}
+        PostMessageW(g_main,kScanStatusMessage,0,0);
+    }
     PublishScanPhase(1,L"Device discovery complete",addressCount,addressCount,first,last);
     if(!anySuccess&&error.empty())error=L"The original scanner did not complete any scan batches.";
     std::vector<Device> discovered;
@@ -1389,6 +1441,8 @@ std::string StateJson() {
     out+=",\"scanButtonText\":\""+JsonEscape(g_originalScanButtonText)+"\",\"scanButtonObjectName\":\""+JsonEscape(g_originalScanButtonName)+"\",\"rangeControlText\":\""+JsonEscape(g_originalRangeControlText)+"\",\"rangeControlObjectName\":\""+JsonEscape(g_originalRangeControlName)+"\"";
     out+=",\"scanButtonCurrentText\":\""+JsonEscape(g_scanButtonUiText)+"\",\"scanUiActive\":";out+=(g_scanUiActive.load()?"true":"false");out+=",\"bottomProgressVisible\":";out+=(g_bottomProgressVisible.load()?"true":"false");out+=",\"bottomProgressValue\":"+std::to_string(g_bottomProgressValue.load())+",\"bottomProgressMaximum\":"+std::to_string(g_bottomProgressMaximum.load());
     out+=",\"resultsViewClass\":\""+JsonEscape(g_resultsViewClass)+"\",\"resultsViewName\":\""+JsonEscape(g_resultsViewName)+"\",\"resultsViewAvailable\":";out+=(g_resultsViewAvailable.load()?"true":"false");out+=",\"sourceRows\":"+std::to_string(g_resultsSourceRows.load())+",\"resultsLastRow\":\""+JsonEscape(g_resultsLastRowPreview)+"\"";
+    size_t bluetoothDeviceCount=std::count_if(g_devices.begin(),g_devices.end(),[](const Device& device){return device.bluetooth;});
+    out+=",\"bluetoothScanningEnabled\":";out+=(g_bluetoothScan.load()?"true":"false");out+=",\"bluetoothDeviceCount\":"+std::to_string(bluetoothDeviceCount);
     out+=",\"deviceCount\":"+std::to_string(g_devices.size())+",\"resultsRows\":"+std::to_string(g_resultsProxyRows.load())+",\"resultsColumns\":"+std::to_string(g_resultsProxyColumns.load())+",\"resultsViewVisible\":"+(g_resultsWidgetVisible.load()?"true":"false")+",\"resultsVisibleRows\":"+std::to_string(g_resultsVisibleRows.load())+",\"showOfflineDevices\":"+(g_showOfflineDevices.load()?"true":"false")+",\"showTimedOutMapPages\":"+(g_showTimedOutMapPages.load()?"true":"false")+",\"ipSubnetSelected\":"+(g_useIpMask.load()?"true":"false")+",\"classCSelected\":"+(g_useClassC.load()?"true":"false")+",\"mapNodes\":"+std::to_string(g_mapNodeCount.load())+",\"mapConnectors\":"+std::to_string(g_mapConnectorCount.load())+",\"mapHostedPages\":"+std::to_string(g_mapPageCount.load())+",\"mapLockedNodes\":"+std::to_string(g_mapLockedNodeCount.load())+",\"mapPreviewReady\":"+std::to_string(previewReady)+",\"mapPreviewPending\":"+std::to_string(previewPending)+",\"mapLastMovedNode\":\""+JsonEscape(g_mapLastMovedNode)+"\",\"mapLastX\":"+std::to_string(g_mapLastX)+",\"mapLastY\":"+std::to_string(g_mapLastY)+",\"servicesChecked\":"+std::to_string(ScanPorts().size())+",\"connectionMonitored\":"+(g_network.connectionMonitorAvailable?"true":"false")+",\"connectionAvailable\":"+(g_connectionAvailable.load()?"true":"false")+",\"connectionAutoPaused\":"+(g_connectionAutoPause.load()?"true":"false")+",\"paused\":"+(g_pauseRequested.load()?"true":"false")+",\"progress\":"+std::to_string(g_scanProgress.load())+",\"total\":"+std::to_string(g_scanTotal.load())+",\"status\":\""+JsonEscape(status)+"\"}";
     return out;
 }
@@ -1396,7 +1450,7 @@ std::string ResultsJson() {
     std::lock_guard<std::mutex> lock(g_dataMutex);std::string out="{\"running\":";out+=(g_scanning.load()?"true":"false");out+=",\"devices\":[";
     for(size_t i=0;i<g_devices.size();++i){
         const auto& d=g_devices[i];if(i)out+=",";
-        out+="{\"ip\":\""+JsonEscape(d.ip)+"\",\"name\":\""+JsonEscape(DisplayDeviceName(d))+"\",\"nameInferred\":"+(IsInferredName(d)?"true":"false")+",\"online\":"+(d.online?"true":"false")+",\"type\":\""+JsonEscape(InferDeviceType(d))+"\",\"os\":\""+JsonEscape(DetectOperatingSystem(d))+"\",\"mac\":\""+JsonEscape(d.mac)+"\",\"company\":\""+JsonEscape(d.vendor)+"\",\"model\":\""+JsonEscape(d.model)+"\",\"printerInfo\":\""+JsonEscape(d.printerInfo)+"\",\"deviceDetails\":[";
+        out+="{\"ip\":\""+JsonEscape(d.bluetooth?L"":d.ip)+"\",\"bluetooth\":"+(d.bluetooth?"true":"false")+",\"name\":\""+JsonEscape(DisplayDeviceName(d))+"\",\"nameInferred\":"+(IsInferredName(d)?"true":"false")+",\"online\":"+(d.online?"true":"false")+",\"type\":\""+JsonEscape(InferDeviceType(d))+"\",\"os\":\""+JsonEscape(DetectOperatingSystem(d))+"\",\"mac\":\""+JsonEscape(d.mac)+"\",\"company\":\""+JsonEscape(d.vendor)+"\",\"model\":\""+JsonEscape(d.model)+"\",\"printerInfo\":\""+JsonEscape(d.printerInfo)+"\",\"deviceDetails\":[";
         for(size_t p=0;p<d.detailLines.size();++p){if(p)out+=",";out+="\""+JsonEscape(d.detailLines[p])+"\"";}
         out+="],\"services\":[";for(size_t p=0;p<d.ports.size();++p){if(p)out+=",";out+="{\"port\":"+std::to_string(d.ports[p])+",\"name\":\""+JsonEscape(ServiceLabel(d.ports[p]))+"\"}";}
         out+="],\"pages\":[";for(size_t p=0;p<d.pages.size();++p){if(p)out+=",";out+="\""+JsonEscape(d.pages[p])+"\"";}
@@ -1903,7 +1957,7 @@ void AppendDevicePages(const Device& device,MapCardItem* card) {
 void RefreshMapDuringScan() {
     if(!g_mapScene||!g_mapRouterCard){RefreshMap();return;}
     std::vector<Device> changed;
-    {std::lock_guard<std::mutex> lock(g_dataMutex);for(const auto& device:g_devices){if(!device.observed||device.ip==g_network.gatewayText)continue;std::wstring fingerprint=DeviceFingerprint(device);auto saved=g_mapDeviceFingerprints.find(device.ip);if(saved==g_mapDeviceFingerprints.end()||saved->second!=fingerprint){changed.push_back(device);g_mapDeviceFingerprints[device.ip]=std::move(fingerprint);}}}
+    {std::lock_guard<std::mutex> lock(g_dataMutex);for(const auto& device:g_devices){if(device.bluetooth||!device.observed||device.ip==g_network.gatewayText)continue;std::wstring fingerprint=DeviceFingerprint(device);auto saved=g_mapDeviceFingerprints.find(device.ip);if(saved==g_mapDeviceFingerprints.end()||saved->second!=fingerprint){changed.push_back(device);g_mapDeviceFingerprints[device.ip]=std::move(fingerprint);}}}
     for(const auto& device:changed){auto found=g_mapDeviceCards.find(device.ip);MapCardItem* card=nullptr;
         if(found==g_mapDeviceCards.end()){size_t index=g_mapDeviceCardOrder.size();qreal x=g_mapDeviceMargin+(qreal)(index%(size_t)g_mapDeviceColumns)*(g_mapDeviceCardWidth+g_mapDeviceGap),y=g_mapDeviceStartY+(qreal)(index/(size_t)g_mapDeviceColumns)*kMapScanRowStep;QString title=Q(DisplayDeviceName(device));auto colors=DeviceCardColors(device);card=AddMapCard(QStringLiteral("device:%1").arg(Q(device.ip)),x,y,g_mapDeviceCardWidth,title,DeviceHtml(device),colors.first,colors.second,device.online?1:0,true,false,QImage(),false,Q(DetectOperatingSystem(device)));g_mapDeviceCards.emplace(device.ip,card);g_mapDeviceCardOrder.push_back(device.ip);}
         else{card=found->second;QString title=Q(DisplayDeviceName(device));auto colors=DeviceCardColors(device);card->UpdateDevice(title,DeviceHtml(device),colors.first,colors.second,device.online,Q(DetectOperatingSystem(device)));}
@@ -1922,7 +1976,7 @@ void RefreshMap() {
     {std::lock_guard<std::mutex> lock(g_dataMutex);devices=g_devices;routerPages=g_routerPages;routerMetadata=g_routerMetadata;routerVendor=g_routerVendor;routerModel=g_routerModel;routerLatency=g_routerResponseTime;routerMac=g_routerMac;}
     Device routerDevice;routerDevice.ip=g_network.gatewayText;routerDevice.name=L"Router / gateway";routerDevice.type=L"Router / gateway";
     std::vector<Device> networkDevices;Device localDevice;bool hasLocal=false;
-    for(const auto& item:devices){if(item.ip==g_network.gatewayText){routerDevice=item;continue;}if(item.ip==g_network.localText){localDevice=item;hasLocal=true;continue;}if(item.observed)networkDevices.push_back(item);}
+    for(const auto& item:devices){if(item.bluetooth)continue;if(item.ip==g_network.gatewayText){routerDevice=item;continue;}if(item.ip==g_network.localText){localDevice=item;hasLocal=true;continue;}if(item.observed)networkDevices.push_back(item);}
     if(!hasLocal&&!g_network.localText.empty()){
         localDevice.ip=g_network.localText;localDevice.type=L"This computer";localDevice.os=L"Windows";localDevice.online=true;localDevice.observed=true;wchar_t host[256]{};DWORD count=(DWORD)std::size(host);
         localDevice.name=GetComputerNameExW(ComputerNameDnsHostname,host,&count)&&host[0]?host:L"Local computer";hasLocal=true;
@@ -2816,6 +2870,7 @@ void SaveAllScanPreferences() {
     auto saveBool=[&](const QString& key,const std::atomic<bool>& value){settings.setValue(QStringLiteral("Scan/")+key,value.load());};
     saveBool(QStringLiteral("originalEngine"),g_useOriginalEngine);saveBool(QStringLiteral("icmp"),g_icmpDiscovery);saveBool(QStringLiteral("tcpPresence"),g_tcpPresenceDiscovery);
     saveBool(QStringLiteral("upnp"),g_upnpDiscovery);saveBool(QStringLiteral("mdns"),g_mdnsDiscovery);saveBool(QStringLiteral("wsd"),g_wsdDiscovery);saveBool(QStringLiteral("udpDiscovery"),g_udpDiscovery);saveBool(QStringLiteral("arpDiscovery"),g_arpDiscovery);
+    saveBool(QStringLiteral("bluetoothScan"),g_bluetoothScan);
     saveBool(QStringLiteral("hostname"),g_hostnameDiscovery);saveBool(QStringLiteral("hostedPages"),g_hostedPageScan);saveBool(QStringLiteral("sharedFolders"),g_sharedFolderScan);saveBool(QStringLiteral("printerMetadata"),g_printerMetadataScan);
     saveBool(QStringLiteral("routerMetadata"),g_routerMetadataScan);saveBool(QStringLiteral("pagePreviews"),g_pagePreviewCapture);saveBool(QStringLiteral("dnsNames"),g_nameDns);saveBool(QStringLiteral("netbiosNames"),g_nameNetbios);saveBool(QStringLiteral("llmnrNames"),g_nameLlmnr);
     saveBool(QStringLiteral("mdnsNames"),g_nameMdns);saveBool(QStringLiteral("snmpNames"),g_nameSnmp);saveBool(QStringLiteral("smbNames"),g_nameSmb);saveBool(QStringLiteral("bannerNames"),g_nameBanners);
@@ -2862,6 +2917,7 @@ void LoadScanPreferences() {
     auto read=[&](const QString& key,std::atomic<bool>& target){target=settings.value(QStringLiteral("Scan/")+key,true).toBool();};
     read(QStringLiteral("originalEngine"),g_useOriginalEngine);read(QStringLiteral("icmp"),g_icmpDiscovery);read(QStringLiteral("tcpPresence"),g_tcpPresenceDiscovery);
     read(QStringLiteral("upnp"),g_upnpDiscovery);read(QStringLiteral("mdns"),g_mdnsDiscovery);read(QStringLiteral("wsd"),g_wsdDiscovery);read(QStringLiteral("udpDiscovery"),g_udpDiscovery);read(QStringLiteral("arpDiscovery"),g_arpDiscovery);
+    g_bluetoothScan=settings.value(QStringLiteral("Scan/bluetoothScan"),false).toBool();
     read(QStringLiteral("hostname"),g_hostnameDiscovery);read(QStringLiteral("hostedPages"),g_hostedPageScan);read(QStringLiteral("sharedFolders"),g_sharedFolderScan);
     read(QStringLiteral("printerMetadata"),g_printerMetadataScan);read(QStringLiteral("routerMetadata"),g_routerMetadataScan);read(QStringLiteral("pagePreviews"),g_pagePreviewCapture);
     read(QStringLiteral("dnsNames"),g_nameDns);read(QStringLiteral("netbiosNames"),g_nameNetbios);read(QStringLiteral("llmnrNames"),g_nameLlmnr);
@@ -2896,7 +2952,7 @@ void SaveScan() {
     QJsonObject manifest;manifest.insert(QStringLiteral("format"),QStringLiteral("AdvancedIPScannerExtended"));manifest.insert(QStringLiteral("version"),2);manifest.insert(QStringLiteral("range"),Q(g_scanRange));manifest.insert(QStringLiteral("savedAt"),QDateTime::currentDateTimeUtc().toString(Qt::ISODate));
     QJsonArray devices,pages;QJsonObject router;std::map<std::string,QByteArray> assets;
     auto addImage=[&](const QImage& image)->QString{if(image.isNull())return QString();QByteArray bytes;QBuffer buffer(&bytes);if(!buffer.open(QIODevice::WriteOnly)||!image.save(&buffer,"PNG"))return QString();QByteArray digest=QCryptographicHash::hash(bytes,QCryptographicHash::Sha256).toHex();QString name=QStringLiteral("assets/")+QString::fromLatin1(digest)+QStringLiteral(".png");assets[name.toStdString()]=std::move(bytes);return name;};
-    {std::lock_guard<std::mutex> lock(g_dataMutex);for(const auto& device:g_devices){QJsonObject item;item.insert(QStringLiteral("ip"),Q(device.ip));item.insert(QStringLiteral("name"),Q(device.name));item.insert(QStringLiteral("type"),Q(device.type));item.insert(QStringLiteral("os"),Q(device.os));item.insert(QStringLiteral("mac"),Q(device.mac));item.insert(QStringLiteral("vendor"),Q(device.vendor));item.insert(QStringLiteral("model"),Q(device.model));item.insert(QStringLiteral("user"),Q(device.user));item.insert(QStringLiteral("printerInfo"),Q(device.printerInfo));item.insert(QStringLiteral("ttl"),(int)device.ttl);item.insert(QStringLiteral("online"),device.online);item.insert(QStringLiteral("observed"),device.observed);QJsonArray ports,pageList,shares,files,detailList;for(auto port:device.ports)ports.append((int)port);for(const auto& page:device.pages)pageList.append(Q(page));for(const auto& share:device.shares)shares.append(Q(share));for(const auto& file:device.sharedFiles)files.append(Q(file));for(const auto& detail:device.detailLines)detailList.append(Q(detail));item.insert(QStringLiteral("ports"),ports);item.insert(QStringLiteral("pages"),pageList);item.insert(QStringLiteral("shares"),shares);item.insert(QStringLiteral("sharedFiles"),files);item.insert(QStringLiteral("detailLines"),detailList);devices.append(item);}
+    {std::lock_guard<std::mutex> lock(g_dataMutex);for(const auto& device:g_devices){QJsonObject item;item.insert(QStringLiteral("ip"),Q(device.ip));item.insert(QStringLiteral("bluetooth"),device.bluetooth);item.insert(QStringLiteral("name"),Q(device.name));item.insert(QStringLiteral("type"),Q(device.type));item.insert(QStringLiteral("os"),Q(device.os));item.insert(QStringLiteral("mac"),Q(device.mac));item.insert(QStringLiteral("vendor"),Q(device.vendor));item.insert(QStringLiteral("model"),Q(device.model));item.insert(QStringLiteral("user"),Q(device.user));item.insert(QStringLiteral("printerInfo"),Q(device.printerInfo));item.insert(QStringLiteral("ttl"),(int)device.ttl);item.insert(QStringLiteral("online"),device.online);item.insert(QStringLiteral("observed"),device.observed);QJsonArray ports,pageList,shares,files,detailList;for(auto port:device.ports)ports.append((int)port);for(const auto& page:device.pages)pageList.append(Q(page));for(const auto& share:device.shares)shares.append(Q(share));for(const auto& file:device.sharedFiles)files.append(Q(file));for(const auto& detail:device.detailLines)detailList.append(Q(detail));item.insert(QStringLiteral("ports"),ports);item.insert(QStringLiteral("pages"),pageList);item.insert(QStringLiteral("shares"),shares);item.insert(QStringLiteral("sharedFiles"),files);item.insert(QStringLiteral("detailLines"),detailList);devices.append(item);}
          router.insert(QStringLiteral("vendor"),Q(g_routerVendor));router.insert(QStringLiteral("model"),Q(g_routerModel));router.insert(QStringLiteral("responseTime"),Q(g_routerResponseTime));router.insert(QStringLiteral("mac"),Q(g_routerMac));router.insert(QStringLiteral("status"),Q(g_routerCheckStatus));router.insert(QStringLiteral("trancoVersion"),Q(g_routerSiteListVersion));QJsonArray routerPages,routerDetails,routerBlockedPages;for(const auto& page:g_routerPages)routerPages.append(Q(page));for(const auto& detail:g_routerMetadata)routerDetails.append(Q(detail));for(const auto& check:g_routerAccessChecks)routerBlockedPages.append(Q(check));router.insert(QStringLiteral("pages"),routerPages);router.insert(QStringLiteral("metadata"),routerDetails);router.insert(QStringLiteral("blockedPages"),routerBlockedPages);
         for(const auto& entry:g_hostedPageMetadata){QJsonObject page;page.insert(QStringLiteral("key"),Q(entry.first));page.insert(QStringLiteral("title"),Q(entry.second.title));page.insert(QStringLiteral("icon"),addImage(entry.second.icon));page.insert(QStringLiteral("preview"),addImage(entry.second.preview));pages.append(page);}}
     std::vector<std::pair<QByteArray,QByteArray>> entries;entries.emplace_back(QByteArray("manifest.json"),JsonBytes(manifest));entries.emplace_back(QByteArray("devices.json"),JsonBytes(devices));entries.emplace_back(QByteArray("router.json"),JsonBytes(router));entries.emplace_back(QByteArray("pages.json"),JsonBytes(pages));entries.emplace_back(QByteArray("assets/"),QByteArray());for(auto& asset:assets)entries.emplace_back(QByteArray(asset.first.data(),(int)asset.first.size()),asset.second);
@@ -2909,7 +2965,7 @@ void LoadScan() {
         if(pagesDoc.isArray())for(const auto& value:pagesDoc.array()){if(!value.isObject())continue;QJsonObject item=value.toObject();std::wstring key=item.value(QStringLiteral("key")).toString().toStdWString();if(key.empty())continue;HostedPageMetadata metadata;metadata.title=item.value(QStringLiteral("title")).toString().toStdWString();auto readImage=[&](const QString& name){QImage image;if(name.isEmpty())return image;auto found=members.find(name.toStdString());if(found!=members.end())image.loadFromData(found->second,"PNG");return image;};metadata.icon=readImage(item.value(QStringLiteral("icon")).toString());metadata.preview=readImage(item.value(QStringLiteral("preview")).toString());if(IsLoadingPlaceholderTitle(metadata.title))metadata.preview=QImage();pageAssets[key]=std::move(metadata);}}
     else{QJsonParseError parseError;QJsonDocument document=QJsonDocument::fromJson(bytes,&parseError);if(parseError.error!=QJsonParseError::NoError||!document.isObject()){QMessageBox::warning(g_mainWidget,QStringLiteral("Load scan"),QStringLiteral("This is not a valid scan file."));return;}root=document.object();}
     std::vector<Device> devices;QJsonArray entries=root.value(QStringLiteral("devices")).toArray();if(entries.size()>10000){QMessageBox::warning(g_mainWidget,QStringLiteral("Load scan"),QStringLiteral("The scan file contains too many devices."));return;}
-    for(const auto& value:entries){if(!value.isObject())continue;QJsonObject item=value.toObject();Device device;device.ip=item.value(QStringLiteral("ip")).toString().toStdWString();IN_ADDR address{};if(InetPtonW(AF_INET,device.ip.c_str(),&address)!=1)continue;device.name=item.value(QStringLiteral("name")).toString().toStdWString();device.type=item.value(QStringLiteral("type")).toString().toStdWString();device.os=item.value(QStringLiteral("os")).toString().toStdWString();device.mac=item.value(QStringLiteral("mac")).toString().toStdWString();device.vendor=item.value(QStringLiteral("vendor")).toString().toStdWString();device.model=item.value(QStringLiteral("model")).toString().toStdWString();device.user=item.value(QStringLiteral("user")).toString().toStdWString();device.printerInfo=item.value(QStringLiteral("printerInfo")).toString().toStdWString();device.ttl=(unsigned char)std::max(0,std::min(255,item.value(QStringLiteral("ttl")).toInt()));device.online=item.value(QStringLiteral("online")).toBool();device.observed=item.value(QStringLiteral("observed")).toBool(device.online);device.detailsScanned=true;device.portsScanned=true;for(const auto& port:item.value(QStringLiteral("ports")).toArray()){int number=port.toInt();if(number>0&&number<=65535)device.ports.push_back((unsigned short)number);}for(const auto& page:item.value(QStringLiteral("pages")).toArray())device.pages.push_back(page.toString().toStdWString());for(const auto& share:item.value(QStringLiteral("shares")).toArray())device.shares.push_back(share.toString().toStdWString());for(const auto& name:item.value(QStringLiteral("sharedFiles")).toArray())device.sharedFiles.push_back(name.toString().toStdWString());for(const auto& detail:item.value(QStringLiteral("detailLines")).toArray())device.detailLines.push_back(detail.toString().toStdWString());NormalizePageRecords(device.pages);devices.push_back(std::move(device));}
+    for(const auto& value:entries){if(!value.isObject())continue;QJsonObject item=value.toObject();Device device;device.bluetooth=item.value(QStringLiteral("bluetooth")).toBool();device.ip=item.value(QStringLiteral("ip")).toString().toStdWString();IN_ADDR address{};if(!device.bluetooth&&InetPtonW(AF_INET,device.ip.c_str(),&address)!=1)continue;device.name=item.value(QStringLiteral("name")).toString().toStdWString();device.type=item.value(QStringLiteral("type")).toString().toStdWString();device.os=item.value(QStringLiteral("os")).toString().toStdWString();device.mac=item.value(QStringLiteral("mac")).toString().toStdWString();device.vendor=item.value(QStringLiteral("vendor")).toString().toStdWString();device.model=item.value(QStringLiteral("model")).toString().toStdWString();device.user=item.value(QStringLiteral("user")).toString().toStdWString();device.printerInfo=item.value(QStringLiteral("printerInfo")).toString().toStdWString();device.ttl=(unsigned char)std::max(0,std::min(255,item.value(QStringLiteral("ttl")).toInt()));device.online=item.value(QStringLiteral("online")).toBool();device.observed=item.value(QStringLiteral("observed")).toBool(device.online);device.detailsScanned=true;device.portsScanned=true;for(const auto& port:item.value(QStringLiteral("ports")).toArray()){int number=port.toInt();if(number>0&&number<=65535)device.ports.push_back((unsigned short)number);}for(const auto& page:item.value(QStringLiteral("pages")).toArray())device.pages.push_back(page.toString().toStdWString());for(const auto& share:item.value(QStringLiteral("shares")).toArray())device.shares.push_back(share.toString().toStdWString());for(const auto& name:item.value(QStringLiteral("sharedFiles")).toArray())device.sharedFiles.push_back(name.toString().toStdWString());for(const auto& detail:item.value(QStringLiteral("detailLines")).toArray())device.detailLines.push_back(detail.toString().toStdWString());NormalizePageRecords(device.pages);devices.push_back(std::move(device));}
     std::sort(devices.begin(),devices.end(),[](const Device& a,const Device& b){return IPv4Number(a.ip)<IPv4Number(b.ip);});
     ++g_scanGeneration;{std::lock_guard<std::mutex> lock(g_previewMutex);g_previewQueue.clear();}{std::lock_guard<std::mutex> lock(g_iconQueueMutex);g_iconQueue.clear();}
     {std::lock_guard<std::mutex> lock(g_dataMutex);g_devices=std::move(devices);g_scanRange=root.value(QStringLiteral("range")).toString().toStdWString();g_routerVendor=root.value(QStringLiteral("routerVendor")).toString(QStringLiteral("Unknown vendor")).toStdWString();g_routerModel=root.value(QStringLiteral("routerModel")).toString(QStringLiteral("Unknown model")).toStdWString();g_routerResponseTime=root.value(QStringLiteral("routerResponseTime")).toString(QStringLiteral("Not measured")).toStdWString();g_routerMac=root.value(QStringLiteral("routerMac")).toString().toStdWString();g_routerCheckStatus=root.value(QStringLiteral("routerStatus")).toString(QStringLiteral("Loaded from scan file.")).toStdWString();g_routerSiteListVersion=root.value(QStringLiteral("routerTrancoVersion")).toString(QStringLiteral("Not checked")).toStdWString();g_routerPages.clear();g_routerMetadata.clear();g_routerAccessChecks.clear();g_hostedPageHtml.clear();for(const auto& page:root.value(QStringLiteral("routerPages")).toArray())g_routerPages.push_back(page.toString().toStdWString());for(const auto& detail:root.value(QStringLiteral("routerMetadata")).toArray())g_routerMetadata.push_back(detail.toString().toStdWString());for(const auto& check:root.value(QStringLiteral("routerAccessChecks")).toArray())g_routerAccessChecks.push_back(check.toString().toStdWString());g_hostedPageMetadata=std::move(pageAssets);}
@@ -2931,7 +2987,7 @@ void ShowScanSettings() {
     if(!g_mainWidget)return;QDialog dialog(g_mainWidget);dialog.setWindowTitle(QStringLiteral("Scan settings"));dialog.resize(720,650);auto* root=new QVBoxLayout(&dialog);auto* scroll=new QScrollArea(&dialog);scroll->setWidgetResizable(true);auto* content=new QWidget(scroll);auto* contentLayout=new QVBoxLayout(content);scroll->setWidget(content);root->addWidget(scroll,1);
     auto addGroup=[&](const QString& title){auto* group=new QGroupBox(title,content);auto* layout=new QVBoxLayout(group);contentLayout->addWidget(group);return layout;};
     AddBoolSetting(contentLayout,QStringLiteral("Show offline addresses in results"),QStringLiteral("showOfflineV2"),g_showOfflineDevices);
-    auto* discovery=addGroup(QStringLiteral("Discovery methods"));AddBoolSetting(discovery,QStringLiteral("Advanced IP Scanner original discovery engine"),QStringLiteral("originalEngine"),g_useOriginalEngine);AddBoolSetting(discovery,QStringLiteral("ICMP echo discovery"),QStringLiteral("icmp"),g_icmpDiscovery);AddBoolSetting(discovery,QStringLiteral("TCP presence checks"),QStringLiteral("tcpPresence"),g_tcpPresenceDiscovery);AddBoolSetting(discovery,QStringLiteral("UDP name and time-service checks"),QStringLiteral("udpDiscovery"),g_udpDiscovery);AddBoolSetting(discovery,QStringLiteral("Neighbor table discovery (ARP)"),QStringLiteral("arpDiscovery"),g_arpDiscovery);AddBoolSetting(discovery,QStringLiteral("UPnP / SSDP discovery"),QStringLiteral("upnp"),g_upnpDiscovery);AddBoolSetting(discovery,QStringLiteral("mDNS discovery"),QStringLiteral("mdns"),g_mdnsDiscovery);AddBoolSetting(discovery,QStringLiteral("Windows device discovery (WSD)"),QStringLiteral("wsd"),g_wsdDiscovery);
+    auto* discovery=addGroup(QStringLiteral("Discovery methods"));AddBoolSetting(discovery,QStringLiteral("Advanced IP Scanner original discovery engine"),QStringLiteral("originalEngine"),g_useOriginalEngine);AddBoolSetting(discovery,QStringLiteral("ICMP echo discovery"),QStringLiteral("icmp"),g_icmpDiscovery);AddBoolSetting(discovery,QStringLiteral("TCP presence checks"),QStringLiteral("tcpPresence"),g_tcpPresenceDiscovery);AddBoolSetting(discovery,QStringLiteral("UDP name and time-service checks"),QStringLiteral("udpDiscovery"),g_udpDiscovery);AddBoolSetting(discovery,QStringLiteral("Neighbor table discovery (ARP)"),QStringLiteral("arpDiscovery"),g_arpDiscovery);AddBoolSetting(discovery,QStringLiteral("UPnP / SSDP discovery"),QStringLiteral("upnp"),g_upnpDiscovery);AddBoolSetting(discovery,QStringLiteral("mDNS discovery"),QStringLiteral("mdns"),g_mdnsDiscovery);AddBoolSetting(discovery,QStringLiteral("Windows device discovery (WSD)"),QStringLiteral("wsd"),g_wsdDiscovery);AddBoolSetting(discovery,QStringLiteral("Bluetooth scanning"),QStringLiteral("bluetoothScan"),g_bluetoothScan);
     auto* vendorDiscovery=addGroup(QStringLiteral("Device-specific methods"));AddBoolSetting(vendorDiscovery,QStringLiteral("Lenovo"),QStringLiteral("lenovoDiscovery"),g_lenovoDiscovery);AddBoolSetting(vendorDiscovery,QStringLiteral("Smartboards"),QStringLiteral("smartboardDiscovery"),g_smartboardDiscovery);
     auto* identity=addGroup(QStringLiteral("Device names and details"));AddBoolSetting(identity,QStringLiteral("Resolve device names"),QStringLiteral("hostname"),g_hostnameDiscovery);AddBoolSetting(identity,QStringLiteral("DNS reverse lookup"),QStringLiteral("dnsNames"),g_nameDns);AddBoolSetting(identity,QStringLiteral("NetBIOS name lookup"),QStringLiteral("netbiosNames"),g_nameNetbios);AddBoolSetting(identity,QStringLiteral("LLMNR name lookup"),QStringLiteral("llmnrNames"),g_nameLlmnr);AddBoolSetting(identity,QStringLiteral("mDNS name lookup"),QStringLiteral("mdnsNames"),g_nameMdns);AddBoolSetting(identity,QStringLiteral("SNMP system name lookup"),QStringLiteral("snmpNames"),g_nameSnmp);AddBoolSetting(identity,QStringLiteral("SMB computer name lookup"),QStringLiteral("smbNames"),g_nameSmb);AddBoolSetting(identity,QStringLiteral("Service banner name lookup"),QStringLiteral("bannerNames"),g_nameBanners);
     auto* operatingSystems=addGroup(QStringLiteral("Operating system detection"));AddBoolSetting(operatingSystems,QStringLiteral("Windows"),QStringLiteral("osWindows"),g_osWindows);AddBoolSetting(operatingSystems,QStringLiteral("macOS"),QStringLiteral("osMacOS"),g_osMacOS);AddBoolSetting(operatingSystems,QStringLiteral("iOS"),QStringLiteral("osIOS"),g_osIOS);AddBoolSetting(operatingSystems,QStringLiteral("tvOS"),QStringLiteral("osTvOS"),g_osTvOS);AddBoolSetting(operatingSystems,QStringLiteral("watchOS"),QStringLiteral("osWatchOS"),g_osWatchOS);AddBoolSetting(operatingSystems,QStringLiteral("Android"),QStringLiteral("osAndroid"),g_osAndroid);AddBoolSetting(operatingSystems,QStringLiteral("Linux"),QStringLiteral("osLinux"),g_osLinux);AddBoolSetting(operatingSystems,QStringLiteral("ChromeOS"),QStringLiteral("osChromeOS"),g_osChromeOS);AddBoolSetting(operatingSystems,QStringLiteral("HarmonyOS"),QStringLiteral("osHarmonyOS"),g_osHarmonyOS);AddBoolSetting(operatingSystems,QStringLiteral("Tizen OS"),QStringLiteral("osTizen"),g_osTizen);AddBoolSetting(operatingSystems,QStringLiteral("Fire OS"),QStringLiteral("osFireOS"),g_osFireOS);AddBoolSetting(operatingSystems,QStringLiteral("Wear OS"),QStringLiteral("osWearOS"),g_osWearOS);AddBoolSetting(operatingSystems,QStringLiteral("webOS"),QStringLiteral("osWebOS"),g_osWebOS);AddBoolSetting(operatingSystems,QStringLiteral("FreeRTOS"),QStringLiteral("osFreeRTOS"),g_osFreeRTOS);AddBoolSetting(operatingSystems,QStringLiteral("FreeBSD"),QStringLiteral("osFreeBSD"),g_osFreeBSD);
