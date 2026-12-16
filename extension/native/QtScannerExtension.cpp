@@ -2502,8 +2502,8 @@ void CheckRouter(uint32_t first,uint32_t last) {
         if((candidate.rootCode>=200&&candidate.rootCode<400)||candidate.rootCode==404){responding.push_back(candidate);plainHttpAvailable|=!candidate.secure&&(candidate.port==80||candidate.port==8080);}
         if(!status.empty()&&candidate.rootCode!=404){
             std::wstring title=XmlTag(pageBody,L"title"),brand=BrandFromText(title);
-            if(!title.empty())metadata.push_back(L"Web page title: "+title);
-            if(routerModel.empty()&&title.find(L"Router")!=std::wstring::npos)routerModel=title;
+            if(!title.empty()&&!IsGenericPageTitle(title))metadata.push_back(L"Web page title: "+title);
+            if(routerModel.empty()&&title.find(L"Router")!=std::wstring::npos&&!IsGenericPageTitle(title))routerModel=title;
             if(vendor==L"Unknown vendor"&&!brand.empty())vendor=brand;
             std::wstring server=HttpHeader(gateway,candidate.port,L"/",WINHTTP_QUERY_SERVER);
             if(!server.empty())metadata.push_back(L"HTTP server: "+server);
@@ -2522,6 +2522,8 @@ void CheckRouter(uint32_t first,uint32_t last) {
     NormalizePageRecords(pages);
     {
         std::lock_guard<std::mutex> lock(g_dataMutex);g_routerVendor=vendor;g_routerModel=routerModel;g_routerPages=std::move(pages);g_routerAccessChecks=std::move(accessChecks);g_routerResponseTime=responseTime;g_routerMac=macText;g_routerMetadata=std::move(metadata);
+        for(const auto& pageRecord:g_routerPages){if(PageCode(pageRecord)!=200)continue;QString keyText=CanonicalUrlKey(PageUrl(pageRecord));if(keyText.isEmpty())continue;auto captured=g_hostedPageMetadata.find(keyText.toStdWString());if(captured==g_hostedPageMetadata.end())continue;std::wstring renderedTitle=Trim(captured->second.title);if(renderedTitle.empty()||IsGenericPageTitle(renderedTitle))continue;
+            g_routerMetadata.erase(std::remove_if(g_routerMetadata.begin(),g_routerMetadata.end(),[](const std::wstring& item){return item.rfind(L"Hosted page title:",0)==0||item.rfind(L"Web page title:",0)==0;}),g_routerMetadata.end());g_routerMetadata.push_back(L"Web page title: "+renderedTitle);if(g_routerModel.empty()||g_routerModel==L"Unknown model")g_routerModel=renderedTitle;break;}
         for(auto& device:g_devices)if(device.ip==gateway){if(device.vendor.empty()||device.vendor==L"Unknown vendor")device.vendor=vendor;device.mac=macText.empty()?device.mac:macText;break;}
         g_routerCheckStatus=L"Check complete. Response time: "+responseTime+L"; "+std::to_wstring(g_routerPages.size())+L" router pages checked; "+std::to_wstring(g_routerAccessChecks.size())+L" likely blocked pages found in Tranco "+g_routerSiteListVersion+L".";
     }
