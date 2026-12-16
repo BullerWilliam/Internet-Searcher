@@ -3002,7 +3002,7 @@ QStringList DeviceCounterOperatingSystems() {
     return {QStringLiteral("Unknown / empty"),QStringLiteral("Windows"),QStringLiteral("macOS"),QStringLiteral("iOS"),QStringLiteral("tvOS"),QStringLiteral("watchOS"),QStringLiteral("Android"),QStringLiteral("Linux"),QStringLiteral("ChromeOS"),QStringLiteral("HarmonyOS"),QStringLiteral("Tizen OS"),QStringLiteral("Fire OS"),QStringLiteral("Wear OS"),QStringLiteral("webOS"),QStringLiteral("FreeRTOS"),QStringLiteral("FreeBSD")};
 }
 QStringList DeviceCounterFields() {
-    return {QStringLiteral("Manufacturer"),QStringLiteral("Name"),QStringLiteral("Comments"),QStringLiteral("IP address"),QStringLiteral("Operating system"),QStringLiteral("Device type"),QStringLiteral("Online status"),QStringLiteral("Hosted pages"),QStringLiteral("Hosted page icons"),QStringLiteral("Open services"),QStringLiteral("Has service")};
+    return {QStringLiteral("Manufacturer"),QStringLiteral("Name"),QStringLiteral("Comments"),QStringLiteral("IP address"),QStringLiteral("Operating system"),QStringLiteral("Device type"),QStringLiteral("Online status"),QStringLiteral("Hosted pages"),QStringLiteral("Hosted page icons"),QStringLiteral("Open services"),QStringLiteral("Open services contain")};
 }
 bool DeviceCounterTextField(const QString& field) {
     return field==QStringLiteral("Manufacturer")||field==QStringLiteral("Name")||field==QStringLiteral("Comments")||field==QStringLiteral("IP address")||field==QStringLiteral("Device type");
@@ -3011,6 +3011,7 @@ bool DeviceCounterNumberField(const QString& field) {
     return field==QStringLiteral("Hosted pages")||field==QStringLiteral("Hosted page icons")||field==QStringLiteral("Open services");
 }
 QString DeviceCounterRuleSummary(const DeviceCounterRule& rule) {
+    if(rule.field==QStringLiteral("Has service"))return QStringLiteral("Open services contain %1").arg(rule.value);
     QString operation=rule.operation;if(operation==QStringLiteral("equals"))operation=QStringLiteral("is");else if(operation==QStringLiteral("contains"))operation=QStringLiteral("contains");else if(operation==QStringLiteral("gte"))operation=QStringLiteral("at least");else if(operation==QStringLiteral("lte"))operation=QStringLiteral("at most");
     QString value=rule.value;if(rule.field==QStringLiteral("Operating system")&&value.isEmpty())value=QStringLiteral("Unknown / empty");
     if(rule.field==QStringLiteral("Has service")){bool ok=false;unsigned short port=(unsigned short)value.toUShort(&ok);if(ok)value=QStringLiteral("%1 (%2)").arg(Q(ServiceLabel(port))).arg(port);}
@@ -3019,18 +3020,19 @@ QString DeviceCounterRuleSummary(const DeviceCounterRule& rule) {
 }
 bool EditDeviceCounterRule(QWidget* parent,DeviceCounterRule& rule) {
     QDialog dialog(parent);dialog.setWindowTitle(QStringLiteral("Device counter rule"));dialog.setMinimumWidth(440);auto* root=new QVBoxLayout(&dialog);auto* form=new QFormLayout();root->addLayout(form);
-    auto* field=new QComboBox(&dialog);for(const auto& item:DeviceCounterFields())field->addItem(item,item);form->addRow(QStringLiteral("Device field"),field);
+    auto* field=new QComboBox(&dialog);for(const auto& item:DeviceCounterFields())field->addItem(item,item==QStringLiteral("Open services contain")?QStringLiteral("Has service"):item);form->addRow(QStringLiteral("Device field"),field);
     auto* operation=new QComboBox(&dialog);form->addRow(QStringLiteral("Requirement"),operation);
-    auto* valueWidget=new QWidget(&dialog);auto* valueLayout=new QHBoxLayout(valueWidget);valueLayout->setContentsMargins(0,0,0,0);auto* textValue=new QLineEdit(valueWidget);auto* choiceValue=new QComboBox(valueWidget);auto* numberValue=new QSpinBox(valueWidget);numberValue->setRange(0,10000);valueLayout->addWidget(textValue);valueLayout->addWidget(choiceValue);valueLayout->addWidget(numberValue);form->addRow(QStringLiteral("Value"),valueWidget);
+    auto* valueWidget=new QWidget(&dialog);auto* valueLayout=new QHBoxLayout(valueWidget);valueLayout->setContentsMargins(0,0,0,0);auto* textValue=new QLineEdit(valueWidget);auto* choiceValue=new QComboBox(valueWidget);auto* numberValue=new QSpinBox(valueWidget);numberValue->setRange(0,10000);valueLayout->addWidget(textValue);valueLayout->addWidget(choiceValue);valueLayout->addWidget(numberValue);auto* valueLabel=new QLabel(QStringLiteral("Value"),&dialog);form->addRow(valueLabel,valueWidget);
     auto populateValue=[&](){QString key=field->currentData().toString();operation->clear();choiceValue->clear();
-        if(DeviceCounterNumberField(key)){operation->addItem(QStringLiteral("is exactly"),QStringLiteral("equals"));operation->addItem(QStringLiteral("is at least"),QStringLiteral("gte"));operation->addItem(QStringLiteral("is at most"),QStringLiteral("lte"));}
+        if(key==QStringLiteral("Has service")){operation->addItem(QStringLiteral("is available"),QStringLiteral("equals"));}
+        else if(DeviceCounterNumberField(key)){operation->addItem(QStringLiteral("is exactly"),QStringLiteral("equals"));operation->addItem(QStringLiteral("is at least"),QStringLiteral("gte"));operation->addItem(QStringLiteral("is at most"),QStringLiteral("lte"));}
         else if(DeviceCounterTextField(key)){operation->addItem(QStringLiteral("is"),QStringLiteral("equals"));operation->addItem(QStringLiteral("contains"),QStringLiteral("contains"));}
         else operation->addItem(QStringLiteral("is"),QStringLiteral("equals"));
         bool text=DeviceCounterTextField(key),numeric=DeviceCounterNumberField(key),choice=!text&&!numeric;
         if(key==QStringLiteral("Operating system")){choiceValue->addItem(QStringLiteral("Unknown / empty"),QString());for(const auto& os:DeviceCounterOperatingSystems())if(os!=QStringLiteral("Unknown / empty"))choiceValue->addItem(os,os);}
         else if(key==QStringLiteral("Online status")){choiceValue->addItem(QStringLiteral("Online"),QStringLiteral("Online"));choiceValue->addItem(QStringLiteral("Offline"),QStringLiteral("Offline"));}
         else if(key==QStringLiteral("Has service")){std::set<unsigned short> ports(kPorts.begin(),kPorts.end());for(unsigned short port:ports)choiceValue->addItem(QStringLiteral("%1 (%2)").arg(Q(ServiceLabel(port))).arg(port),QString::number(port));}
-        textValue->setVisible(text);numberValue->setVisible(numeric);choiceValue->setVisible(choice);valueWidget->setVisible(true);
+        textValue->setVisible(text);numberValue->setVisible(numeric);choiceValue->setVisible(choice);valueLabel->setText(key==QStringLiteral("Has service")?QStringLiteral("Service"):QStringLiteral("Value"));valueWidget->setVisible(true);
     };
     QObject::connect(field,static_cast<void(QComboBox::*)(int)>(&QComboBox::currentIndexChanged),&dialog,[&](){populateValue();});
     if(!rule.field.isEmpty()){int index=field->findData(rule.field);if(index>=0)field->setCurrentIndex(index);}populateValue();
