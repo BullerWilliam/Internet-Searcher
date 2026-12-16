@@ -2286,10 +2286,10 @@ void CaptureHostedPage(const std::wstring& url,uint64_t generation) {
     if(generation!=g_scanGeneration.load()||g_cancelRequested.load())return;QString canonical=CanonicalUrlKey(Q(url));if(canonical.isEmpty())return;std::wstring html=CachedHostedPageHtml(url),previewUrl=url;
     if(html.empty()){HostedPageResolution resolved=ResolveHostedPage(url,kHostedPreviewFetchTimeoutMs);if(generation!=g_scanGeneration.load()||g_cancelRequested.load())return;html=resolved.body;if(!resolved.effectiveUrl.empty())previewUrl=resolved.effectiveUrl;if(!html.empty())CacheHostedPageHtml(previewUrl,html);}
     std::wstring title=XmlTag(html,L"title"),renderedTitle;QImage preview=CaptureHostedPageImage(previewUrl,html,renderedTitle);if(generation!=g_scanGeneration.load()||g_cancelRequested.load())return;
-    renderedTitle=Trim(renderedTitle);if(!renderedTitle.empty()&&!IsGenericPageTitle(renderedTitle))title=renderedTitle;
-    QUrl pageUrl(Q(url));bool routerRoot=pageUrl.host()==Q(g_network.gatewayText)&&pageUrl.path().isEmpty()||pageUrl.host()==Q(g_network.gatewayText)&&pageUrl.path()==QStringLiteral("/");
+    renderedTitle=Trim(renderedTitle);if(!renderedTitle.empty()&&(!IsGenericPageTitle(renderedTitle)||IsLoadingPlaceholderTitle(title)))title=renderedTitle;
+    QUrl pageUrl(Q(url));bool routerPage=pageUrl.host()==Q(g_network.gatewayText);
     {std::lock_guard<std::mutex> lock(g_dataMutex);auto& metadata=g_hostedPageMetadata[canonical.toStdWString()];metadata.title=Trim(title);metadata.preview=preview;metadata.queued=false;
-        if(routerRoot&&!title.empty()&&!IsGenericPageTitle(title)){if(g_routerModel.empty())g_routerModel=Trim(title);std::wstring detail=L"Hosted page title: "+Trim(title);if(std::find(g_routerMetadata.begin(),g_routerMetadata.end(),detail)==g_routerMetadata.end())g_routerMetadata.push_back(std::move(detail));}}
+        if(routerPage&&!title.empty()&&!IsGenericPageTitle(title)){if(g_routerModel.empty()||g_routerModel==L"Unknown model")g_routerModel=Trim(title);g_routerMetadata.erase(std::remove_if(g_routerMetadata.begin(),g_routerMetadata.end(),[](const std::wstring& item){return item.rfind(L"Hosted page title:",0)==0||item.rfind(L"Web page title:",0)==0;}),g_routerMetadata.end());g_routerMetadata.push_back(L"Web page title: "+Trim(title));}}
     if(g_main){auto* key=new std::wstring(canonical.toStdWString());if(!PostMessageW(g_main,kHostedPreviewReadyMessage,0,(LPARAM)key))delete key;}QueueHostedPageIcon(previewUrl,html,generation);
 }
 void HostedPagePreviewWorker() {
