@@ -10,6 +10,7 @@
 #include <shellapi.h>
 #include <iphlpapi.h>
 #include <icmpapi.h>
+#include <wlanapi.h>
 #include <winhttp.h>
 #include <wincodec.h>
 #include <windns.h>
@@ -134,6 +135,7 @@
 #include <vector>
 
 #pragma comment(lib, "Iphlpapi.lib")
+#pragma comment(lib, "Wlanapi.lib")
 #pragma comment(lib, "Ws2_32.lib")
 #pragma comment(lib, "Winhttp.lib")
 #pragma comment(lib, "Netapi32.lib")
@@ -164,6 +166,7 @@ std::atomic<bool> g_useOriginalEngine{true},g_icmpDiscovery{true},g_tcpPresenceD
 std::atomic<bool> g_upnpDiscovery{true},g_mdnsDiscovery{true},g_wsdDiscovery{true},g_udpDiscovery{true},g_arpDiscovery{true};
 std::atomic<bool> g_hostnameDiscovery{true},g_hostedPageScan{true},g_sharedFolderScan{true},g_printerMetadataScan{true};
 std::atomic<bool> g_routerMetadataScan{true},g_pagePreviewCapture{true},g_pauseRequested{false};
+std::atomic<bool> g_connectionAutoPause{false},g_connectionAvailable{true};
 std::atomic<bool> g_checkBlockedUrls{true},g_cancelRequested{false};
 std::atomic<unsigned> g_trancoSiteLimit{1000};
 std::atomic<bool> g_scanning{false};
@@ -226,6 +229,9 @@ struct HostedPageIconJob { std::wstring url,html;uint64_t generation=0; };
 struct NetworkInfo {
     IN_ADDR local{}, gateway{};
     ULONG prefix = 24;
+    ULONG interfaceIndex = 0;
+    GUID interfaceGuid{};
+    bool wifi = false, connectionMonitorAvailable = false;
     std::wstring cidr, localText, gatewayText;
 };
 struct AddressChunk { uint32_t first=0,last=0; };
@@ -619,6 +625,15 @@ std::wstring IpToString(IN_ADDR addr) {
     wchar_t text[INET_ADDRSTRLEN]{}; InetNtopW(AF_INET, &addr, text, INET_ADDRSTRLEN); return text;
 }
 
+bool AdapterGuid(const char* adapterName, GUID& guid) {
+    if(!adapterName||!*adapterName)return false;
+    wchar_t text[128]{};int length=MultiByteToWideChar(CP_ACP,0,adapterName,-1,text,(int)std::size(text));
+    if(length<=1)return false;
+    std::wstring value(text);
+    if(value.front()!=L'{')value=L"{"+value+L"}";
+    return CLSIDFromString(value.data(),&guid)==S_OK;
+}
+
 bool FindNetwork(NetworkInfo& info) {
     ULONG bytes = 16 * 1024;
     std::vector<unsigned char> buffer(bytes);
@@ -645,10 +660,50 @@ bool FindNetwork(NetworkInfo& info) {
     auto* gateway = reinterpret_cast<sockaddr_in*>(best->FirstGatewayAddress->Address.lpSockaddr);
     info.local = local->sin_addr; info.gateway = gateway->sin_addr;
     info.prefix = best->FirstUnicastAddress->OnLinkPrefixLength;
+    info.interfaceIndex = best->IfIndex;
+    info.wifi = best->IfType == IF_TYPE_IEEE80211;
+    info.connectionMonitorAvailable = AdapterGuid(best->AdapterName,info.interfaceGuid);
     if (info.prefix < 20 || info.prefix > 32) info.prefix = 24;
     info.localText = IpToString(info.local); info.gatewayText = IpToString(info.gateway);
     info.cidr = info.localText + L"/" + std::to_wstring(info.prefix);
     return true;
+}
+
+bool NetworkConnectionAvailable() {
+    if(!g_network.connectionMonitorAvailable)return true;
+    HANDLE client=nullptr;DWORD negotiatedVersion=0;
+    bool wlanStateKnown=false,connected=false;
+    if(g_network.wifi&&WlanOpenHandle(2,nullptr,&negotiatedVersion,&client)==ERROR_SUCCESS){
+        PWLAN_INTERFACE_INFO_LIST interfaces=nullptr;
+        DWORD status=WlanEnumInterfaces(client,nullptr,&interfaces);
+        if(status==ERROR_SUCCESS&&interfaces){
+            for(DWORD i=0;i<interfaces->dwNumberOfItems;++i){
+                const WLAN_INTERFACE_INFO& item=interfaces->InterfaceInfo[i];
+                if(IsEqualGUID(item.InterfaceGuid,g_network.interfaceGuid)){
+                    wlanStateKnown=true;connected=item.isState==wlan_interface_state_connected;
+                    break;
+                }
+            }
+        }
+        if(interfaces)WlanFreeMemory(interfaces);
+        WlanCloseHandle(client,nullptr);
+    }
+    if(wlanStateKnown&&!connected)return false;
+
+    ULONG bytes=16*1024;std::vector<unsigned char> buffer(bytes);
+    ULONG flags=GAA_FLAG_INCLUDE_GATEWAYS|GAA_FLAG_SKIP_ANYCAST|GAA_FLAG_SKIP_MULTICAST|GAA_FLAG_SKIP_DNS_SERVER;
+    ULONG result=GetAdaptersAddresses(AF_INET,flags,nullptr,reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()),&bytes);
+    if(result==ERROR_BUFFER_OVERFLOW){buffer.resize(bytes);result=GetAdaptersAddresses(AF_INET,flags,nullptr,reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data()),&bytes);}
+    if(result!=NO_ERROR)return false;
+    for(auto* adapter=reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());adapter;adapter=adapter->Next){
+        GUID guid{};
+        if(!AdapterGuid(adapter->AdapterName,guid)||!IsEqualGUID(guid,g_network.interfaceGuid))continue;
+        if(adapter->OperStatus!=IfOperStatusUp||!adapter->FirstUnicastAddress||!adapter->FirstGatewayAddress)return false;
+        auto* local=reinterpret_cast<sockaddr_in*>(adapter->FirstUnicastAddress->Address.lpSockaddr);
+        auto* gateway=reinterpret_cast<sockaddr_in*>(adapter->FirstGatewayAddress->Address.lpSockaddr);
+        return local&&gateway&&local->sin_addr.s_addr&&gateway->sin_addr.s_addr;
+    }
+    return false;
 }
 bool ParseCidr(const std::wstring& text, uint32_t& network, uint32_t& mask, uint32_t& count) {
     auto slash = text.find(L'/'); if (slash == std::wstring::npos) return false;
@@ -1051,7 +1106,7 @@ std::vector<std::wstring> Split(const std::wstring& line, wchar_t delimiter) {
 std::wstring QuoteArg(const std::wstring& value) { return L"\""+value+L"\""; }
 bool PauseGate() {
     if(!g_pauseRequested.load())return false;
-    {std::lock_guard<std::mutex> lock(g_dataMutex);g_scanMessage=L"Paused. Resume to repeat the interrupted scan step.";}
+    {std::lock_guard<std::mutex> lock(g_dataMutex);g_scanMessage=g_connectionAutoPause.load()?(g_network.wifi?L"Wi-Fi connection lost. Scan paused until the connection returns.":L"Network connection lost. Scan paused until the connection returns."):L"Paused. Resume to repeat the interrupted scan step.";}
     PostMessageW(g_main,kScanStatusMessage,0,0);
     std::unique_lock<std::mutex> lock(g_pauseMutex);
     g_pauseCondition.wait(lock,[]{return !g_pauseRequested.load();});
@@ -1059,15 +1114,43 @@ bool PauseGate() {
     PostMessageW(g_main,kScanStatusMessage,0,0);
     return true;
 }
+void UpdatePauseControl(bool paused) {
+    QString tooltip=paused?QStringLiteral("Resume and repeat the interrupted step."):QStringLiteral("Pause the current scan.");
+    if(g_connectionAutoPause.load())tooltip=g_network.wifi?QStringLiteral("Waiting for the Wi-Fi connection to return."):QStringLiteral("Waiting for the network connection to return.");
+    if(g_pauseButton){if(g_pauseButton!=g_originalPauseButton)g_pauseButton->setText(paused?QStringLiteral("Resume"):QStringLiteral("Pause"));g_pauseButton->setToolTip(tooltip);g_pauseButton->setChecked(paused);}
+    if(g_originalPauseButton&&g_originalPauseButton!=g_pauseButton)g_originalPauseButton->setToolTip(tooltip);
+}
+void MonitorNetworkConnection() {
+    if(!g_network.connectionMonitorAvailable){g_connectionAvailable=true;return;}
+    const bool connected=NetworkConnectionAvailable();
+    g_connectionAvailable=connected;
+    if(!g_scanning.load()||g_cancelRequested.load())return;
+    if(!connected){
+        if(!g_pauseRequested.exchange(true)){
+            g_connectionAutoPause=true;
+            {std::lock_guard<std::mutex> lock(g_dataMutex);g_scanMessage=(g_network.wifi?L"Wi-Fi connection lost. Scan paused until the connection returns.":L"Network connection lost. Scan paused until the connection returns.");}
+            UpdatePauseControl(true);PostMessageW(g_main,kScanStatusMessage,0,0);
+        }
+        return;
+    }
+    if(g_connectionAutoPause.exchange(false)){
+        g_pauseReplay=true;g_pauseRequested=false;g_pauseCondition.notify_all();
+        {std::lock_guard<std::mutex> lock(g_dataMutex);g_scanMessage=(g_network.wifi?L"Wi-Fi connection restored. Resuming scan…":L"Network connection restored. Resuming scan…");}
+        UpdatePauseControl(false);PostMessageW(g_main,kScanStatusMessage,0,0);
+    }
+}
 void ToggleScanPause() {
     if(!g_scanning.load()||g_cancelRequested.load())return;
     bool paused=g_pauseRequested.load();
-    if(paused){g_pauseRequested=false;g_pauseReplay=true;g_pauseCondition.notify_all();}
-    else g_pauseRequested=true;
+    if(paused&&g_network.connectionMonitorAvailable&&!g_connectionAvailable.load()){
+        {std::lock_guard<std::mutex> lock(g_dataMutex);g_scanMessage=(g_network.wifi?L"Wi-Fi connection lost. Scan will resume automatically when the connection returns.":L"Network connection lost. Scan will resume automatically when the connection returns.");}
+        PostMessageW(g_main,kScanStatusMessage,0,0);return;
+    }
+    if(paused){g_connectionAutoPause=false;g_pauseRequested=false;g_pauseReplay=true;g_pauseCondition.notify_all();}
+    else {g_connectionAutoPause=false;g_pauseRequested=true;}
     {std::lock_guard<std::mutex> lock(g_dataMutex);g_scanMessage=paused?L"Resuming scan…":L"Pause requested. Finishing the current step…";}
     PostMessageW(g_main,kScanStatusMessage,0,0);
-    if(g_pauseButton){if(g_pauseButton!=g_originalPauseButton)g_pauseButton->setText(paused?QStringLiteral("Pause"):QStringLiteral("Resume"));g_pauseButton->setToolTip(paused?QStringLiteral("Pause the current scan."):QStringLiteral("Resume and repeat the interrupted step."));g_pauseButton->setChecked(!paused);}
-    if(g_originalPauseButton&&g_originalPauseButton!=g_pauseButton)g_originalPauseButton->setToolTip(paused?QStringLiteral("Pause the current scan."):QStringLiteral("Resume and repeat the interrupted step."));
+    UpdatePauseControl(!paused);
 }
 bool PauseOrCancelScan() {
     while(g_pauseRequested.load()&&!g_cancelRequested.load())PauseGate();
@@ -1076,7 +1159,7 @@ bool PauseOrCancelScan() {
 void RequestScanCancel() {
     if(!g_scanning.load()||g_cancelRequested.exchange(true))return;
     ++g_scanGeneration;
-    g_pauseRequested=false;g_pauseReplay=false;g_pauseCondition.notify_all();
+    g_pauseRequested=false;g_pauseReplay=false;g_connectionAutoPause=false;g_pauseCondition.notify_all();
     {std::lock_guard<std::mutex> lock(g_previewMutex);g_previewQueue.clear();}
     {std::lock_guard<std::mutex> lock(g_iconQueueMutex);g_iconQueue.clear();}
     {std::lock_guard<std::mutex> lock(g_dataMutex);g_scanMessage=L"Stopping scan and clearing partial results…";}
@@ -1305,7 +1388,7 @@ std::string StateJson() {
     out+=",\"scanButtonText\":\""+JsonEscape(g_originalScanButtonText)+"\",\"scanButtonObjectName\":\""+JsonEscape(g_originalScanButtonName)+"\",\"rangeControlText\":\""+JsonEscape(g_originalRangeControlText)+"\",\"rangeControlObjectName\":\""+JsonEscape(g_originalRangeControlName)+"\"";
     out+=",\"scanButtonCurrentText\":\""+JsonEscape(g_scanButtonUiText)+"\",\"scanUiActive\":";out+=(g_scanUiActive.load()?"true":"false");out+=",\"bottomProgressVisible\":";out+=(g_bottomProgressVisible.load()?"true":"false");out+=",\"bottomProgressValue\":"+std::to_string(g_bottomProgressValue.load())+",\"bottomProgressMaximum\":"+std::to_string(g_bottomProgressMaximum.load());
     out+=",\"resultsViewClass\":\""+JsonEscape(g_resultsViewClass)+"\",\"resultsViewName\":\""+JsonEscape(g_resultsViewName)+"\",\"resultsViewAvailable\":";out+=(g_resultsViewAvailable.load()?"true":"false");out+=",\"sourceRows\":"+std::to_string(g_resultsSourceRows.load())+",\"resultsLastRow\":\""+JsonEscape(g_resultsLastRowPreview)+"\"";
-    out+=",\"deviceCount\":"+std::to_string(g_devices.size())+",\"resultsRows\":"+std::to_string(g_resultsProxyRows.load())+",\"resultsColumns\":"+std::to_string(g_resultsProxyColumns.load())+",\"resultsViewVisible\":"+(g_resultsWidgetVisible.load()?"true":"false")+",\"resultsVisibleRows\":"+std::to_string(g_resultsVisibleRows.load())+",\"showOfflineDevices\":"+(g_showOfflineDevices.load()?"true":"false")+",\"ipSubnetSelected\":"+(g_useIpMask.load()?"true":"false")+",\"classCSelected\":"+(g_useClassC.load()?"true":"false")+",\"mapNodes\":"+std::to_string(g_mapNodeCount.load())+",\"mapConnectors\":"+std::to_string(g_mapConnectorCount.load())+",\"mapHostedPages\":"+std::to_string(g_mapPageCount.load())+",\"mapLockedNodes\":"+std::to_string(g_mapLockedNodeCount.load())+",\"mapPreviewReady\":"+std::to_string(previewReady)+",\"mapPreviewPending\":"+std::to_string(previewPending)+",\"mapLastMovedNode\":\""+JsonEscape(g_mapLastMovedNode)+"\",\"mapLastX\":"+std::to_string(g_mapLastX)+",\"mapLastY\":"+std::to_string(g_mapLastY)+",\"servicesChecked\":"+std::to_string(ScanPorts().size())+",\"paused\":"+(g_pauseRequested.load()?"true":"false")+",\"progress\":"+std::to_string(g_scanProgress.load())+",\"total\":"+std::to_string(g_scanTotal.load())+",\"status\":\""+JsonEscape(status)+"\"}";
+    out+=",\"deviceCount\":"+std::to_string(g_devices.size())+",\"resultsRows\":"+std::to_string(g_resultsProxyRows.load())+",\"resultsColumns\":"+std::to_string(g_resultsProxyColumns.load())+",\"resultsViewVisible\":"+(g_resultsWidgetVisible.load()?"true":"false")+",\"resultsVisibleRows\":"+std::to_string(g_resultsVisibleRows.load())+",\"showOfflineDevices\":"+(g_showOfflineDevices.load()?"true":"false")+",\"ipSubnetSelected\":"+(g_useIpMask.load()?"true":"false")+",\"classCSelected\":"+(g_useClassC.load()?"true":"false")+",\"mapNodes\":"+std::to_string(g_mapNodeCount.load())+",\"mapConnectors\":"+std::to_string(g_mapConnectorCount.load())+",\"mapHostedPages\":"+std::to_string(g_mapPageCount.load())+",\"mapLockedNodes\":"+std::to_string(g_mapLockedNodeCount.load())+",\"mapPreviewReady\":"+std::to_string(previewReady)+",\"mapPreviewPending\":"+std::to_string(previewPending)+",\"mapLastMovedNode\":\""+JsonEscape(g_mapLastMovedNode)+"\",\"mapLastX\":"+std::to_string(g_mapLastX)+",\"mapLastY\":"+std::to_string(g_mapLastY)+",\"servicesChecked\":"+std::to_string(ScanPorts().size())+",\"connectionMonitored\":"+(g_network.connectionMonitorAvailable?"true":"false")+",\"connectionAvailable\":"+(g_connectionAvailable.load()?"true":"false")+",\"connectionAutoPaused\":"+(g_connectionAutoPause.load()?"true":"false")+",\"paused\":"+(g_pauseRequested.load()?"true":"false")+",\"progress\":"+std::to_string(g_scanProgress.load())+",\"total\":"+std::to_string(g_scanTotal.load())+",\"status\":\""+JsonEscape(status)+"\"}";
     return out;
 }
 std::string ResultsJson() {
@@ -2972,6 +3055,9 @@ void InstallQtTabs() {
     QObject::connect(g_mainTabs,&QTabWidget::currentChanged,[=](int index){{std::lock_guard<std::mutex> lock(g_dataMutex);g_uiTab=g_mainTabs->tabText(index);}if(index==g_resultsTabIndex)RefreshTable();if(index==g_mapTabIndex&&g_mapView){if(!g_mapViewInitialized){g_mapUserNavigated=false;g_mapView->setTransform(QTransform());g_mapView->horizontalScrollBar()->setValue(0);g_mapView->verticalScrollBar()->setValue(0);}RefreshMap();}if(g_scanning.load())UpdateScanProgressUi(true);else UpdateResultsFooter();});
     RestoreMainWindowGeometry();RefreshTable();RefreshMap();RefreshRouterPage();
     g_extensionReady=true;
+    auto* wifiMonitorTimer=new QTimer(g_mainWidget);wifiMonitorTimer->setInterval(1000);
+    QObject::connect(wifiMonitorTimer,&QTimer::timeout,g_mainWidget,[](){MonitorNetworkConnection();});
+    wifiMonitorTimer->start();MonitorNetworkConnection();
 }
 
 void PublishScanStatus(const std::wstring& status) {
@@ -2983,7 +3069,7 @@ void BeginScan(const std::wstring& range) {
     uint32_t first=0,last=0;if(!ParseScanRange(range,first,last))return;
     bool expected=false;if(!g_scanning.compare_exchange_strong(expected,true))return;
     ++g_scanGeneration;g_cancelRequested=false;{std::lock_guard<std::mutex> lock(g_previewMutex);g_previewQueue.clear();}{std::lock_guard<std::mutex> lock(g_iconQueueMutex);g_iconQueue.clear();}
-    g_pauseRequested=false;g_pauseReplay=false;g_pauseCondition.notify_all();if(g_pauseButton){if(g_pauseButton!=g_originalPauseButton)g_pauseButton->setText(QStringLiteral("Pause"));g_pauseButton->setToolTip(QStringLiteral("Pause the current scan."));g_pauseButton->setChecked(false);g_pauseButton->setEnabled(true);}
+    g_pauseRequested=false;g_pauseReplay=false;g_connectionAutoPause=false;g_pauseCondition.notify_all();if(g_pauseButton){if(g_pauseButton!=g_originalPauseButton)g_pauseButton->setText(QStringLiteral("Pause"));g_pauseButton->setToolTip(QStringLiteral("Pause the current scan."));g_pauseButton->setChecked(false);g_pauseButton->setEnabled(true);}
     {
         std::lock_guard<std::mutex> lock(g_dataMutex);
         g_devices.clear();g_hostedPageMetadata.clear();g_hostedPageHtml.clear();g_routerPages.clear();g_routerMetadata.clear();g_routerAccessChecks.clear();
@@ -2993,13 +3079,13 @@ void BeginScan(const std::wstring& range) {
     g_routerSiteCheckProgress=0;g_routerSiteCheckTotal=0;g_routerSiteTimeoutCount=0;g_routerSiteBlockedCount=0;
     g_mapPositions.clear();g_mapUserNavigated=false;
     g_scanProgress=0;g_scanTotal=(unsigned)(last-first+1);g_scanPhase=1;PublishScanPhase(1,L"Discovering devices across the selected range",0,(unsigned)(last-first+1),first,last);if(g_statusLabel){std::lock_guard<std::mutex> lock(g_dataMutex);g_statusLabel->setText(Q(g_scanMessage));}UpdateScanProgressUi(true);
-    if(g_resultsSortProxy)g_resultsSortProxy->invalidateFilter();RefreshTable();if(g_mapScene)RefreshMap();RefreshRouterPage();RefreshPrinterTable();
+    if(g_resultsSortProxy)g_resultsSortProxy->invalidateFilter();RefreshTable();if(g_mapScene)RefreshMap();RefreshRouterPage();RefreshPrinterTable();MonitorNetworkConnection();
     std::thread([range](){
         std::wstring error;bool ok=RunOriginalConsoleScan(range,error);
         const bool cancelled=g_cancelRequested.load();
         {std::lock_guard<std::mutex> lock(g_dataMutex);if(cancelled){g_devices.clear();g_hostedPageMetadata.clear();g_hostedPageHtml.clear();g_routerPages.clear();g_routerMetadata.clear();g_routerAccessChecks.clear();g_routerVendor=L"Unknown vendor";g_routerModel.clear();g_routerResponseTime=L"Not measured";g_routerMac.clear();g_routerSiteListVersion=L"Not checked";g_routerCheckStatus=L"Scan cancelled.";g_scanMessage=L"Scan cancelled. Partial results cleared.";}else g_scanMessage=ok?(error.empty()?L"Scan finished.":L"Scan finished with some incomplete batches: "+error):error;}
         if(cancelled){g_mapPositions.clear();g_mapUserNavigated=false;g_routerSiteCheckProgress=0;g_routerSiteCheckTotal=0;g_routerSiteTimeoutCount=0;g_routerSiteBlockedCount=0;}
-        g_scanning=false;g_cancelRequested=false;g_routerSiteCheckRunning=false;g_pauseRequested=false;g_pauseCondition.notify_all();
+        g_scanning=false;g_cancelRequested=false;g_routerSiteCheckRunning=false;g_pauseRequested=false;g_connectionAutoPause=false;g_pauseCondition.notify_all();
         PostMessageW(g_main,kScanFinishedMessage,ok?1:0,0);
     }).detach();
 }
