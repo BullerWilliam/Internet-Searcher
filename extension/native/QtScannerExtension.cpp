@@ -47,6 +47,7 @@
 #include <QtWidgets/QLabel>
 #include <QtWidgets/QTableWidget>
 #include <QtWidgets/QTableWidgetItem>
+#include <QtWidgets/QListWidget>
 #include <QtWidgets/QTableView>
 #include <QtWidgets/QTreeView>
 #include <QtWidgets/QHeaderView>
@@ -241,6 +242,8 @@ struct NetworkInfo {
 };
 struct AddressChunk { uint32_t first=0,last=0; };
 struct BridgeCommand { std::string action; std::wstring argument; };
+struct DeviceCounterRule { QString field,operation,value; };
+struct DeviceCounter { QString name;std::vector<DeviceCounterRule> rules; };
 
 HWND g_main = nullptr;
 WNDPROC g_originalWndProc = nullptr;
@@ -278,6 +281,9 @@ QCheckBox* g_newColoringToggle = nullptr;
 QPushButton* g_printToPrinterButton = nullptr;
 QPushButton* g_openPrinterPageButton = nullptr;
 QPushButton* g_clearScanButton = nullptr;
+QWidget* g_deviceCounterContainer = nullptr;
+QHBoxLayout* g_deviceCounterLayout = nullptr;
+std::vector<QLabel*> g_deviceCounterLabels;
 QWidget* g_resultsPage = nullptr;
 QAbstractItemView* g_resultsView = nullptr;
 std::wstring g_resultsViewClass, g_resultsViewName;
@@ -313,6 +319,7 @@ std::atomic<int> g_scanPhase{0};
 std::atomic<unsigned> g_invisibleWindowCount{0};
 std::mutex g_dataMutex;
 std::vector<Device> g_devices;
+std::vector<DeviceCounter> g_deviceCounters;
 std::wstring g_scanMessage = L"Ready. Start a scan from the original Results toolbar.";
 std::wstring g_scanRange;
 std::wstring g_routerVendor = L"Unknown vendor";
@@ -472,6 +479,11 @@ public:
         return Qt::ItemIsEnabled|Qt::ItemIsSelectable;
     }
     int SourceRowCount() const { return m_source?m_source->rowCount():0; }
+    std::map<QString,QString> CommentsByIp() const {
+        std::map<QString,QString> comments;if(!m_source)return comments;int commentsColumn=-1;
+        for(int column=0;column<m_source->columnCount();++column){QString header=m_source->headerData(column,Qt::Horizontal,Qt::DisplayRole).toString().trimmed().toUpper();if(header==QStringLiteral("COMMENT")||header==QStringLiteral("COMMENTS")){commentsColumn=column;break;}}
+        if(commentsColumn<0)return comments;for(int row=0;row<m_source->rowCount();++row){QString ip=SourceIp(row);if(ip.isEmpty())continue;QString text=m_source->data(m_source->index(row,commentsColumn),Qt::DisplayRole).toString().trimmed();if(!text.isEmpty())comments[ip]=text;}return comments;
+    }
     QString IpForRow(int row) const {
         const int sourceRows=m_source?m_source->rowCount():0;
         if(row<sourceRows)return SourceIp(row);
@@ -2858,6 +2870,14 @@ void SaveAppSetting(const QString& key,const QVariant& value) {
     QSettings settings(QStringLiteral("Advanced IP Scanner"),QStringLiteral("Advanced IP Scanner Extended"));
     settings.setValue(key,value);settings.sync();
 }
+QJsonArray DeviceCountersToJson(const std::vector<DeviceCounter>& counters) {
+    QJsonArray array;for(const auto& counter:counters){QJsonObject item;item.insert(QStringLiteral("name"),counter.name);QJsonArray rules;for(const auto& rule:counter.rules){QJsonObject value;value.insert(QStringLiteral("field"),rule.field);value.insert(QStringLiteral("operation"),rule.operation);value.insert(QStringLiteral("value"),rule.value);rules.append(value);}item.insert(QStringLiteral("rules"),rules);array.append(item);}return array;
+}
+std::vector<DeviceCounter> DeviceCountersFromJson(const QByteArray& bytes) {
+    std::vector<DeviceCounter> counters;QJsonParseError error{};QJsonDocument document=QJsonDocument::fromJson(bytes,&error);if(error.error!=QJsonParseError::NoError||!document.isArray())return counters;
+    for(const auto& value:document.array()){if(!value.isObject()||counters.size()>=100)continue;QJsonObject item=value.toObject();DeviceCounter counter;counter.name=item.value(QStringLiteral("name")).toString().trimmed();if(counter.name.isEmpty())continue;for(const auto& ruleValue:item.value(QStringLiteral("rules")).toArray()){if(!ruleValue.isObject()||counter.rules.size()>=50)continue;QJsonObject ruleObject=ruleValue.toObject();DeviceCounterRule rule;rule.field=ruleObject.value(QStringLiteral("field")).toString();rule.operation=ruleObject.value(QStringLiteral("operation")).toString();rule.value=ruleObject.value(QStringLiteral("value")).toString();if(!rule.field.isEmpty()&&!rule.operation.isEmpty())counter.rules.push_back(std::move(rule));}counters.push_back(std::move(counter));}
+    return counters;
+}
 void SaveAllScanPreferences() {
     QSettings settings(QStringLiteral("Advanced IP Scanner"),QStringLiteral("Advanced IP Scanner Extended"));
     auto saveBool=[&](const QString& key,const std::atomic<bool>& value){settings.setValue(QStringLiteral("Scan/")+key,value.load());};
@@ -2873,6 +2893,7 @@ void SaveAllScanPreferences() {
     saveBool(QStringLiteral("lenovoDiscovery"),g_lenovoDiscovery);saveBool(QStringLiteral("smartboardDiscovery"),g_smartboardDiscovery);saveBool(QStringLiteral("optimizeSpeed"),g_optimizeSpeed);saveBool(QStringLiteral("blockedUrlCheck"),g_checkBlockedUrls);
     saveBool(QStringLiteral("showOfflineV2"),g_showOfflineDevices);settings.setValue(QStringLiteral("Scan/ipMaskV2"),g_useIpMask.load());settings.setValue(QStringLiteral("Scan/classCV2"),g_useClassC.load());
     settings.setValue(QStringLiteral("Scan/trancoSiteLimit"),(int)g_trancoSiteLimit.load());settings.setValue(QStringLiteral("Map/newColoringV1"),g_newColoring.load());settings.setValue(QStringLiteral("Scan/showTimedOutMapPages"),g_showTimedOutMapPages.load());
+    settings.setValue(QStringLiteral("DeviceCounters/definitions"),QJsonDocument(DeviceCountersToJson(g_deviceCounters)).toJson(QJsonDocument::Compact));
     {std::lock_guard<std::mutex> lock(g_settingsMutex);for(unsigned short port:kPorts)settings.setValue(QStringLiteral("Services/%1").arg(port),g_enabledPorts.find(port)!=g_enabledPorts.end());}
     settings.sync();
 }
@@ -2926,6 +2947,7 @@ void LoadScanPreferences() {
     g_useIpMask=settings.value(QStringLiteral("Scan/ipMaskV2"),true).toBool();g_useClassC=settings.value(QStringLiteral("Scan/classCV2"),true).toBool();
     g_newColoring=settings.value(QStringLiteral("Map/newColoringV1"),false).toBool();
     g_showTimedOutMapPages=settings.value(QStringLiteral("Scan/showTimedOutMapPages"),true).toBool();
+    g_deviceCounters=DeviceCountersFromJson(settings.value(QStringLiteral("DeviceCounters/definitions")).toByteArray());
     std::lock_guard<std::mutex> lock(g_settingsMutex);g_enabledPorts.clear();for(auto port:kPorts)if(settings.value(QStringLiteral("Services/%1").arg(port),true).toBool())g_enabledPorts.insert(port);
 }
 struct StoredZipMember { QByteArray name,data;uint32_t crc=0,offset=0; };
@@ -2976,6 +2998,96 @@ void AddBoolSetting(QVBoxLayout* layout,const QString& label,const QString& key,
     auto* check=new QCheckBox(label,layout->parentWidget());check->setChecked(target.load());layout->addWidget(check);
     QObject::connect(check,&QCheckBox::toggled,check,[&target,key,check](bool enabled){target=enabled;SaveAppSetting(QStringLiteral("Scan/")+key,enabled);if(&target==&g_showOfflineDevices){if(g_showOfflineToggle&&g_showOfflineToggle!=check){QSignalBlocker blocker(g_showOfflineToggle);g_showOfflineToggle->setChecked(enabled);}if(g_resultsSortProxy)g_resultsSortProxy->invalidateFilter();RefreshTable();RefreshMap();}else if(&target==&g_showTimedOutMapPages)RefreshMap();});
 }
+QStringList DeviceCounterOperatingSystems() {
+    return {QStringLiteral("Unknown / empty"),QStringLiteral("Windows"),QStringLiteral("macOS"),QStringLiteral("iOS"),QStringLiteral("tvOS"),QStringLiteral("watchOS"),QStringLiteral("Android"),QStringLiteral("Linux"),QStringLiteral("ChromeOS"),QStringLiteral("HarmonyOS"),QStringLiteral("Tizen OS"),QStringLiteral("Fire OS"),QStringLiteral("Wear OS"),QStringLiteral("webOS"),QStringLiteral("FreeRTOS"),QStringLiteral("FreeBSD")};
+}
+QStringList DeviceCounterFields() {
+    return {QStringLiteral("Manufacturer"),QStringLiteral("Name"),QStringLiteral("Comments"),QStringLiteral("IP address"),QStringLiteral("Operating system"),QStringLiteral("Device type"),QStringLiteral("Online status"),QStringLiteral("Hosted pages"),QStringLiteral("Hosted page icons"),QStringLiteral("Open services"),QStringLiteral("Has service")};
+}
+bool DeviceCounterTextField(const QString& field) {
+    return field==QStringLiteral("Manufacturer")||field==QStringLiteral("Name")||field==QStringLiteral("Comments")||field==QStringLiteral("IP address")||field==QStringLiteral("Device type");
+}
+bool DeviceCounterNumberField(const QString& field) {
+    return field==QStringLiteral("Hosted pages")||field==QStringLiteral("Hosted page icons")||field==QStringLiteral("Open services");
+}
+QString DeviceCounterRuleSummary(const DeviceCounterRule& rule) {
+    QString operation=rule.operation;if(operation==QStringLiteral("equals"))operation=QStringLiteral("is");else if(operation==QStringLiteral("contains"))operation=QStringLiteral("contains");else if(operation==QStringLiteral("gte"))operation=QStringLiteral("at least");else if(operation==QStringLiteral("lte"))operation=QStringLiteral("at most");
+    QString value=rule.value;if(rule.field==QStringLiteral("Operating system")&&value.isEmpty())value=QStringLiteral("Unknown / empty");
+    if(rule.field==QStringLiteral("Has service")){bool ok=false;unsigned short port=(unsigned short)value.toUShort(&ok);if(ok)value=QStringLiteral("%1 (%2)").arg(Q(ServiceLabel(port))).arg(port);}
+    if(DeviceCounterNumberField(rule.field))return QStringLiteral("%1 %2 %3").arg(rule.field,operation,value);
+    return QStringLiteral("%1 %2 \"%3\"").arg(rule.field,operation,value);
+}
+bool EditDeviceCounterRule(QWidget* parent,DeviceCounterRule& rule) {
+    QDialog dialog(parent);dialog.setWindowTitle(QStringLiteral("Device counter rule"));dialog.setMinimumWidth(440);auto* root=new QVBoxLayout(&dialog);auto* form=new QFormLayout();root->addLayout(form);
+    auto* field=new QComboBox(&dialog);for(const auto& item:DeviceCounterFields())field->addItem(item,item);form->addRow(QStringLiteral("Device field"),field);
+    auto* operation=new QComboBox(&dialog);form->addRow(QStringLiteral("Requirement"),operation);
+    auto* valueWidget=new QWidget(&dialog);auto* valueLayout=new QHBoxLayout(valueWidget);valueLayout->setContentsMargins(0,0,0,0);auto* textValue=new QLineEdit(valueWidget);auto* choiceValue=new QComboBox(valueWidget);auto* numberValue=new QSpinBox(valueWidget);numberValue->setRange(0,10000);valueLayout->addWidget(textValue);valueLayout->addWidget(choiceValue);valueLayout->addWidget(numberValue);form->addRow(QStringLiteral("Value"),valueWidget);
+    auto populateValue=[&](){QString key=field->currentData().toString();operation->clear();choiceValue->clear();
+        if(DeviceCounterNumberField(key)){operation->addItem(QStringLiteral("is exactly"),QStringLiteral("equals"));operation->addItem(QStringLiteral("is at least"),QStringLiteral("gte"));operation->addItem(QStringLiteral("is at most"),QStringLiteral("lte"));}
+        else if(DeviceCounterTextField(key)){operation->addItem(QStringLiteral("is"),QStringLiteral("equals"));operation->addItem(QStringLiteral("contains"),QStringLiteral("contains"));}
+        else operation->addItem(QStringLiteral("is"),QStringLiteral("equals"));
+        bool text=DeviceCounterTextField(key),numeric=DeviceCounterNumberField(key),choice=!text&&!numeric;
+        if(key==QStringLiteral("Operating system")){choiceValue->addItem(QStringLiteral("Unknown / empty"),QString());for(const auto& os:DeviceCounterOperatingSystems())if(os!=QStringLiteral("Unknown / empty"))choiceValue->addItem(os,os);}
+        else if(key==QStringLiteral("Online status")){choiceValue->addItem(QStringLiteral("Online"),QStringLiteral("Online"));choiceValue->addItem(QStringLiteral("Offline"),QStringLiteral("Offline"));}
+        else if(key==QStringLiteral("Has service")){std::set<unsigned short> ports(kPorts.begin(),kPorts.end());for(unsigned short port:ports)choiceValue->addItem(QStringLiteral("%1 (%2)").arg(Q(ServiceLabel(port))).arg(port),QString::number(port));}
+        textValue->setVisible(text);numberValue->setVisible(numeric);choiceValue->setVisible(choice);valueWidget->setVisible(true);
+    };
+    QObject::connect(field,static_cast<void(QComboBox::*)(int)>(&QComboBox::currentIndexChanged),&dialog,[&](){populateValue();});
+    if(!rule.field.isEmpty()){int index=field->findData(rule.field);if(index>=0)field->setCurrentIndex(index);}populateValue();
+    int operationIndex=operation->findData(rule.operation);if(operationIndex>=0)operation->setCurrentIndex(operationIndex);
+    if(DeviceCounterTextField(rule.field))textValue->setText(rule.value);else if(DeviceCounterNumberField(rule.field)){bool ok=false;int number=rule.value.toInt(&ok);numberValue->setValue(ok?number:0);}else{int index=choiceValue->findData(rule.value);if(index>=0)choiceValue->setCurrentIndex(index);}
+    auto* buttons=new QDialogButtonBox(QDialogButtonBox::Save|QDialogButtonBox::Cancel,&dialog);root->addWidget(buttons);QObject::connect(buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);QObject::connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);if(dialog.exec()!=QDialog::Accepted)return false;
+    rule.field=field->currentData().toString();rule.operation=operation->currentData().toString();if(DeviceCounterTextField(rule.field))rule.value=textValue->text().trimmed();else if(DeviceCounterNumberField(rule.field))rule.value=QString::number(numberValue->value());else rule.value=choiceValue->currentData().toString();return true;
+}
+bool DeviceCounterRuleMatches(const DeviceCounterRule& rule,const Device& device,const QString& comments,int iconCount) {
+    const QString& field=rule.field;
+    if(DeviceCounterTextField(field)){
+        QString actual;if(field==QStringLiteral("Manufacturer"))actual=Q(device.vendor);else if(field==QStringLiteral("Name"))actual=Q(DisplayDeviceName(device));else if(field==QStringLiteral("Comments"))actual=comments;else if(field==QStringLiteral("IP address"))actual=device.bluetooth?QString():Q(device.ip);else if(field==QStringLiteral("Device type"))actual=device.bluetooth?QString():Q(InferDeviceType(device));
+        return rule.operation==QStringLiteral("contains")?actual.contains(rule.value,Qt::CaseInsensitive):actual.compare(rule.value,Qt::CaseInsensitive)==0;
+    }
+    if(field==QStringLiteral("Operating system")){QString actual=device.bluetooth?QString():Q(DetectOperatingSystem(device));return actual.compare(rule.value,Qt::CaseInsensitive)==0;}
+    if(field==QStringLiteral("Online status"))return (device.online?QStringLiteral("Online"):QStringLiteral("Offline")).compare(rule.value,Qt::CaseInsensitive)==0;
+    if(field==QStringLiteral("Has service")){bool ok=false;unsigned short port=(unsigned short)rule.value.toUShort(&ok);return ok&&std::find(device.ports.begin(),device.ports.end(),port)!=device.ports.end();}
+    int actual=field==QStringLiteral("Hosted pages")?(int)device.pages.size():field==QStringLiteral("Hosted page icons")?iconCount:field==QStringLiteral("Open services")?(int)device.ports.size():-1;bool ok=false;int wanted=rule.value.toInt(&ok);if(actual<0||!ok)return false;
+    if(rule.operation==QStringLiteral("gte"))return actual>=wanted;if(rule.operation==QStringLiteral("lte"))return actual<=wanted;return actual==wanted;
+}
+void RebuildDeviceCounterToolbar();
+void UpdateDeviceCounterToolbarCounts() {
+    if(!g_deviceCounterContainer||g_deviceCounterLabels.size()!=g_deviceCounters.size())return;
+    std::vector<Device> devices;std::set<QString> iconKeys;{std::lock_guard<std::mutex> lock(g_dataMutex);devices=g_devices;for(const auto& entry:g_hostedPageMetadata)if(!entry.second.icon.isNull())iconKeys.insert(Q(entry.first));}
+    std::map<QString,QString> comments;if(g_servicesProxy)comments=g_servicesProxy->CommentsByIp();
+    for(size_t counterIndex=0;counterIndex<g_deviceCounters.size();++counterIndex){const DeviceCounter& counter=g_deviceCounters[counterIndex];bool needsIcons=std::any_of(counter.rules.begin(),counter.rules.end(),[](const DeviceCounterRule& rule){return rule.field==QStringLiteral("Hosted page icons");});int count=0;
+        for(const auto& device:devices){int icons=0;if(needsIcons){std::set<QString> seen;for(const auto& page:device.pages){QString key=CanonicalPageKey(page);if(key.isEmpty()||seen.find(key)!=seen.end())continue;seen.insert(key);if(iconKeys.find(key)!=iconKeys.end())++icons;}}
+            QString comment;auto commentEntry=comments.find(Q(device.ip));if(commentEntry!=comments.end())comment=commentEntry->second;bool matches=true;for(const auto& rule:counter.rules)if(!DeviceCounterRuleMatches(rule,device,comment,icons)){matches=false;break;}if(matches)++count;
+        }
+        g_deviceCounterLabels[counterIndex]->setText(QStringLiteral("%1: %2").arg(counter.name).arg(count));g_deviceCounterLabels[counterIndex]->setToolTip(QStringLiteral("Devices matching all %1 rule(s)").arg(counter.rules.size()));
+    }
+}
+void RebuildDeviceCounterToolbar() {
+    if(!g_deviceCounterLayout||!g_deviceCounterContainer)return;while(QLayoutItem* item=g_deviceCounterLayout->takeAt(0)){if(QWidget* widget=item->widget())widget->deleteLater();delete item;}g_deviceCounterLabels.clear();
+    for(size_t index=0;index<g_deviceCounters.size();++index){if(index){auto* divider=new QFrame(g_deviceCounterContainer);divider->setFrameShape(QFrame::VLine);divider->setFrameShadow(QFrame::Sunken);divider->setFixedSize(7,18);g_deviceCounterLayout->addWidget(divider);}auto* label=new QLabel(g_deviceCounterContainer);label->setObjectName(QStringLiteral("aipsDeviceCounter_%1").arg(index));label->setMinimumWidth(70);g_deviceCounterLayout->addWidget(label);g_deviceCounterLabels.push_back(label);}
+    g_deviceCounterContainer->setVisible(!g_deviceCounters.empty());UpdateDeviceCounterToolbarCounts();
+}
+void ShowDeviceCounters() {
+    if(!g_mainWidget)return;std::vector<DeviceCounter> working=g_deviceCounters;QDialog dialog(g_mainWidget);dialog.setWindowTitle(QStringLiteral("Device counters"));dialog.resize(820,520);auto* dialogLayout=new QVBoxLayout(&dialog);auto* root=new QHBoxLayout();dialogLayout->addLayout(root,1);
+    auto* left=new QWidget(&dialog);left->setMinimumWidth(210);auto* leftLayout=new QVBoxLayout(left);leftLayout->addWidget(new QLabel(QStringLiteral("Counters"),left));auto* counterList=new QListWidget(left);counterList->setObjectName(QStringLiteral("aipsDeviceCounterList"));leftLayout->addWidget(counterList,1);auto* newCounterButton=new QPushButton(QStringLiteral("New counter"),left);auto* removeCounterButton=new QPushButton(QStringLiteral("Remove counter"),left);leftLayout->addWidget(newCounterButton);leftLayout->addWidget(removeCounterButton);root->addWidget(left);
+    auto* right=new QWidget(&dialog);auto* rightLayout=new QVBoxLayout(right);auto* nameForm=new QFormLayout();auto* nameEdit=new QLineEdit(right);nameEdit->setObjectName(QStringLiteral("aipsDeviceCounterName"));nameForm->addRow(QStringLiteral("Counter name"),nameEdit);rightLayout->addLayout(nameForm);auto* ruleHint=new QLabel(QStringLiteral("All rules must match. A counter with no rules counts every device."),right);rightLayout->addWidget(ruleHint);auto* ruleTable=new QTableWidget(0,2,right);ruleTable->setObjectName(QStringLiteral("aipsDeviceCounterRules"));ruleTable->setHorizontalHeaderLabels(QStringList()<<QStringLiteral("Field")<<QStringLiteral("Requirement"));ruleTable->setSelectionBehavior(QAbstractItemView::SelectRows);ruleTable->setSelectionMode(QAbstractItemView::SingleSelection);ruleTable->setEditTriggers(QAbstractItemView::NoEditTriggers);ruleTable->horizontalHeader()->setStretchLastSection(true);rightLayout->addWidget(ruleTable,1);auto* ruleButtons=new QHBoxLayout();auto* addRuleButton=new QPushButton(QStringLiteral("Add rule"),right);auto* editRuleButton=new QPushButton(QStringLiteral("Edit rule"),right);auto* removeRuleButton=new QPushButton(QStringLiteral("Remove rule"),right);ruleButtons->addWidget(addRuleButton);ruleButtons->addWidget(editRuleButton);ruleButtons->addWidget(removeRuleButton);ruleButtons->addStretch(1);rightLayout->addLayout(ruleButtons);root->addWidget(right,1);
+    auto* buttons=new QDialogButtonBox(QDialogButtonBox::Save|QDialogButtonBox::Cancel,&dialog);dialogLayout->addWidget(buttons);
+    int current=-1;auto storeCurrentName=[&](){if(current>=0&&current<(int)working.size())working[(size_t)current].name=nameEdit->text().trimmed();};
+    auto refreshRules=[&](){ruleTable->setRowCount(0);if(current<0||current>=(int)working.size())return;const auto& rules=working[(size_t)current].rules;ruleTable->setRowCount((int)rules.size());for(size_t row=0;row<rules.size();++row){auto* fieldItem=new QTableWidgetItem(rules[row].field);auto* conditionItem=new QTableWidgetItem(DeviceCounterRuleSummary(rules[row]));fieldItem->setFlags(fieldItem->flags()&~Qt::ItemIsEditable);conditionItem->setFlags(conditionItem->flags()&~Qt::ItemIsEditable);ruleTable->setItem((int)row,0,fieldItem);ruleTable->setItem((int)row,1,conditionItem);}ruleTable->resizeColumnsToContents();};
+    auto loadCounter=[&](int index){current=index;bool valid=current>=0&&current<(int)working.size();nameEdit->setEnabled(valid);ruleTable->setEnabled(valid);addRuleButton->setEnabled(valid);editRuleButton->setEnabled(false);removeRuleButton->setEnabled(false);removeCounterButton->setEnabled(valid);nameEdit->setText(valid?working[(size_t)current].name:QString());refreshRules();};
+    auto refreshCounterList=[&](int selected){QSignalBlocker blocker(counterList);counterList->clear();for(const auto& counter:working)counterList->addItem(counter.name);if(selected>=0&&selected<counterList->count())counterList->setCurrentRow(selected);else counterList->setCurrentRow(-1);loadCounter(selected>=0&&selected<counterList->count()?selected:-1);};
+    QObject::connect(counterList,&QListWidget::currentRowChanged,&dialog,[&](int index){storeCurrentName();loadCounter(index);});
+    QObject::connect(newCounterButton,&QPushButton::clicked,&dialog,[&](){storeCurrentName();DeviceCounter counter;counter.name=QStringLiteral("Counter %1").arg(working.size()+1);working.push_back(std::move(counter));refreshCounterList((int)working.size()-1);nameEdit->selectAll();nameEdit->setFocus();});
+    QObject::connect(removeCounterButton,&QPushButton::clicked,&dialog,[&](){if(current<0||current>=(int)working.size())return;storeCurrentName();int selected=current;working.erase(working.begin()+current);if(selected>=(int)working.size())selected=(int)working.size()-1;refreshCounterList(selected);});
+    auto editRuleAt=[&](int row){if(current<0||current>=(int)working.size()||row<0||row>=(int)working[(size_t)current].rules.size())return;DeviceCounterRule rule=working[(size_t)current].rules[(size_t)row];if(EditDeviceCounterRule(&dialog,rule)){working[(size_t)current].rules[(size_t)row]=std::move(rule);refreshRules();ruleTable->selectRow(row);}};
+    QObject::connect(addRuleButton,&QPushButton::clicked,&dialog,[&](){if(current<0||current>=(int)working.size())return;DeviceCounterRule rule;if(EditDeviceCounterRule(&dialog,rule)){working[(size_t)current].rules.push_back(std::move(rule));refreshRules();ruleTable->selectRow(ruleTable->rowCount()-1);}});
+    QObject::connect(editRuleButton,&QPushButton::clicked,&dialog,[&](){editRuleAt(ruleTable->currentRow());});QObject::connect(ruleTable,&QTableWidget::cellDoubleClicked,&dialog,[&](int row,int){editRuleAt(row);});
+    QObject::connect(removeRuleButton,&QPushButton::clicked,&dialog,[&](){if(current<0||current>=(int)working.size())return;int row=ruleTable->currentRow();if(row<0||row>=(int)working[(size_t)current].rules.size())return;working[(size_t)current].rules.erase(working[(size_t)current].rules.begin()+row);refreshRules();});
+    QObject::connect(ruleTable,&QTableWidget::itemSelectionChanged,&dialog,[&](){bool selected=ruleTable->currentRow()>=0;editRuleButton->setEnabled(current>=0&&selected);removeRuleButton->setEnabled(current>=0&&selected);});
+    QObject::connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);QObject::connect(buttons,&QDialogButtonBox::accepted,&dialog,[&](){storeCurrentName();for(size_t i=0;i<working.size();++i){working[i].name=working[i].name.trimmed();if(working[i].name.isEmpty()){QMessageBox::information(&dialog,QStringLiteral("Device counters"),QStringLiteral("Give each counter a name before saving."));return;}for(size_t j=0;j<i;++j)if(working[i].name.compare(working[j].name,Qt::CaseInsensitive)==0){QMessageBox::information(&dialog,QStringLiteral("Device counters"),QStringLiteral("Counter names must be unique."));return;}}g_deviceCounters=working;SaveAppSetting(QStringLiteral("DeviceCounters/definitions"),QJsonDocument(DeviceCountersToJson(g_deviceCounters)).toJson(QJsonDocument::Compact));RebuildDeviceCounterToolbar();dialog.accept();});
+    refreshCounterList(working.empty()?-1:0);dialog.exec();
+}
 void ShowScanSettings() {
     if(!g_mainWidget)return;QDialog dialog(g_mainWidget);dialog.setWindowTitle(QStringLiteral("Scan settings"));dialog.resize(720,650);auto* root=new QVBoxLayout(&dialog);auto* scroll=new QScrollArea(&dialog);scroll->setWidgetResizable(true);auto* content=new QWidget(scroll);auto* contentLayout=new QVBoxLayout(content);scroll->setWidget(content);root->addWidget(scroll,1);
     auto addGroup=[&](const QString& title){auto* group=new QGroupBox(title,content);auto* layout=new QVBoxLayout(group);contentLayout->addWidget(group);return layout;};
@@ -3014,6 +3126,7 @@ void InstallQtTabs() {
     if(auto* bar=g_mainWidget->menuBar()){
         bar->clear();QMenu* file=bar->addMenu(QStringLiteral("File"));file->addAction(QStringLiteral("Save scan"),g_mainWidget,[](){SaveScan();});file->addAction(QStringLiteral("Load scan"),g_mainWidget,[](){LoadScan();});
         QAction* settings=bar->addAction(QStringLiteral("Settings"));QObject::connect(settings,&QAction::triggered,g_mainWidget,[](){ShowScanSettings();});
+        QAction* deviceCounters=bar->addAction(QStringLiteral("Device counter"));deviceCounters->setObjectName(QStringLiteral("aipsDeviceCounterMenu"));QObject::connect(deviceCounters,&QAction::triggered,g_mainWidget,[](){ShowDeviceCounters();});
     }
     if(g_resultsPage){
         const auto views=g_resultsPage->findChildren<QAbstractItemView*>(QString(),Qt::FindChildrenRecursively);
@@ -3058,7 +3171,9 @@ void InstallQtTabs() {
     if(g_originalPauseButton){g_originalPauseButton->setEnabled(false);auto* filter=new PauseButtonFilter(g_mainWidget);g_originalPauseButton->installEventFilter(filter);}
     if(g_originalScanButton){auto* filter=new ScanButtonFilter(g_mainWidget);g_originalScanButton->installEventFilter(filter);}
     QWidget* toolbarSpacer=new QWidget(optionsToolbar);toolbarSpacer->setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Preferred);optionsToolbar->addWidget(toolbarSpacer);
+    g_deviceCounterContainer=new QWidget(optionsToolbar);g_deviceCounterContainer->setObjectName(QStringLiteral("aipsDeviceCounterContainer"));g_deviceCounterLayout=new QHBoxLayout(g_deviceCounterContainer);g_deviceCounterLayout->setContentsMargins(2,0,2,0);g_deviceCounterLayout->setSpacing(4);optionsToolbar->addWidget(g_deviceCounterContainer);RebuildDeviceCounterToolbar();
     g_clearScanButton=new QPushButton(QStringLiteral("Clear"),optionsToolbar);g_clearScanButton->setObjectName(QStringLiteral("aipsClearScan"));optionsToolbar->addWidget(g_clearScanButton);QObject::connect(g_clearScanButton,&QPushButton::clicked,g_clearScanButton,[](){ClearScanData();});
+    auto* deviceCounterTimer=new QTimer(g_mainWidget);deviceCounterTimer->setInterval(1000);QObject::connect(deviceCounterTimer,&QTimer::timeout,g_mainWidget,[](){UpdateDeviceCounterToolbarCounts();});deviceCounterTimer->start();
     g_statusBar=g_mainWidget->findChild<QStatusBar*>();if(!g_statusBar){g_statusBar=g_mainWidget->statusBar();g_createdStatusBar=true;g_statusBar->hide();}
     auto* resultsFooterTimer=new QTimer(g_mainWidget);resultsFooterTimer->setInterval(250);QObject::connect(resultsFooterTimer,&QTimer::timeout,g_mainWidget,[](){if(g_invisibleWindowsLabel)g_invisibleWindowsLabel->setText(QStringLiteral("Invisible Windows Open: %1").arg(g_invisibleWindowCount.load()));if(g_routerSiteProgressLabel&&g_routerSiteProgressBar){const unsigned done=g_routerSiteCheckProgress.load(),total=g_routerSiteCheckTotal.load();const bool running=g_routerSiteCheckRunning.load();std::wstring version;{std::lock_guard<std::mutex> lock(g_dataMutex);version=g_routerSiteListVersion;}if(version==L"Disabled"&&!running&&total==0){g_routerSiteProgressLabel->setText(QStringLiteral("Blocked URL checks disabled in Settings"));g_routerSiteProgressBar->setRange(0,100);g_routerSiteProgressBar->setValue(0);g_routerSiteProgressBar->setFormat(QStringLiteral("Disabled"));}else if(running&&total==0){g_routerSiteProgressLabel->setText(QStringLiteral("Fetching latest Tranco ranking…"));g_routerSiteProgressBar->setRange(0,100);g_routerSiteProgressBar->setValue(0);g_routerSiteProgressBar->setFormat(QStringLiteral("Fetching…"));}else if(total){const unsigned safeDone=std::min(done,total);g_routerSiteProgressLabel->setText(QStringLiteral("Tranco %1 — %2 / %3 websites checked").arg(Q(version)).arg(safeDone).arg(total));g_routerSiteProgressBar->setRange(0,(int)total);g_routerSiteProgressBar->setValue((int)safeDone);g_routerSiteProgressBar->setFormat(QStringLiteral("%p%"));}else{g_routerSiteProgressLabel->setText(version==L"Unavailable"?QStringLiteral("Latest Tranco ranking unavailable"):QStringLiteral("No ranked-site check yet"));g_routerSiteProgressBar->setRange(0,100);g_routerSiteProgressBar->setValue(0);g_routerSiteProgressBar->setFormat(QStringLiteral("%p%"));}}if(g_scanning.load())UpdateScanProgressUi(true);else UpdateResultsFooter();});resultsFooterTimer->start();
     for(auto* oldBar:g_statusBar->findChildren<QProgressBar*>())oldBar->hide();g_statusBar->setSizeGripEnabled(false);g_statusBar->setMinimumHeight(42);
