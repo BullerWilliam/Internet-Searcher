@@ -37,6 +37,7 @@
 #include <QtWidgets/QLineEdit>
 #include <QtWidgets/QPushButton>
 #include <QtWidgets/QCheckBox>
+#include <QtWidgets/QFrame>
 #include <QtWidgets/QFileDialog>
 #include <QtWidgets/QMessageBox>
 #include <QtWidgets/QToolBar>
@@ -2745,6 +2746,7 @@ void InstallQtTabs() {
     if(!g_originalScanButton){auto* fallback=new QToolButton(optionsToolbar);fallback->setText(QStringLiteral("Scan"));fallback->setObjectName(QStringLiteral("aipsScanButtonFallback"));fallback->setMinimumWidth(84);g_originalScanButton=fallback;g_originalScanButtonText=L"Scan";g_originalScanButtonName=L"aipsScanButtonFallback";}moveToOptionsToolbar(g_originalScanButton);g_globalScanButton=g_originalScanButton;
     if(g_originalPauseButton){g_pauseButton=g_originalPauseButton;moveToOptionsToolbar(g_pauseButton);}else{auto* pause=new QToolButton(optionsToolbar);pause->setText(QStringLiteral("Pause"));pause->setObjectName(QStringLiteral("aipsPauseScan"));pause->setEnabled(false);optionsToolbar->addWidget(pause);g_pauseButton=pause;QObject::connect(pause,&QAbstractButton::clicked,pause,[](){ToggleScanPause();});}
     g_showOfflineToggle=new QCheckBox(QStringLiteral("Show offline devices"),optionsToolbar);g_showOfflineToggle->setObjectName(QStringLiteral("aipsShowOffline"));g_showOfflineToggle->setChecked(g_showOfflineDevices.load());optionsToolbar->addWidget(g_showOfflineToggle);
+    auto* invisibleWindowsSeparator=new QFrame(optionsToolbar);invisibleWindowsSeparator->setObjectName(QStringLiteral("aipsInvisibleWindowsSeparator"));invisibleWindowsSeparator->setFrameShape(QFrame::VLine);invisibleWindowsSeparator->setFrameShadow(QFrame::Sunken);invisibleWindowsSeparator->setFixedSize(9,18);optionsToolbar->addWidget(invisibleWindowsSeparator);
     g_invisibleWindowsLabel=new QLabel(QStringLiteral("Invisible Windows Open: 0"),optionsToolbar);g_invisibleWindowsLabel->setObjectName(QStringLiteral("aipsInvisibleWindows"));optionsToolbar->addWidget(g_invisibleWindowsLabel);
     for(QToolBar* oldBar:originalToolbars){if(!oldBar||oldBar==optionsToolbar)continue;bool hasSearch=false;QLineEdit* searchEdit=nullptr;for(auto* edit:oldBar->findChildren<QLineEdit*>()){if(edit==g_rangeEdit)continue;QString identity=edit->objectName()+QStringLiteral(" ")+edit->placeholderText()+QStringLiteral(" ")+edit->toolTip();if(identity.contains(QStringLiteral("search"),Qt::CaseInsensitive)||!searchEdit){hasSearch=true;searchEdit=edit;if(identity.contains(QStringLiteral("search"),Qt::CaseInsensitive))break;}}
         const auto actions=oldBar->actions();for(QAction* action:actions){QWidget* widget=oldBar->widgetForAction(action);bool ownsSearch=hasSearch&&widget&&searchEdit&&(widget==searchEdit||widget->isAncestorOf(searchEdit));if(ownsSearch)continue;oldBar->removeAction(action);if(widget)widget->deleteLater();action->deleteLater();}
