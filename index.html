@@ -89,7 +89,7 @@
         <progress class="download-progress" id="download-progress" max="100" value="0" aria-label="Download progress" hidden></progress>
         <div class="package-facts" aria-label="Download package information">
           <div class="fact">Build<strong id="release-version">Checking…</strong></div>
-          <div class="fact">Package<strong id="release-size">Checking…</strong></div>
+          <div class="fact">Download<strong id="release-size">Checking…</strong></div>
           <div class="fact">Integrity<strong>SHA-256 verified</strong></div>
         </div>
       </div>
@@ -119,11 +119,11 @@
     </section>
 
     <section class="install" aria-labelledby="install-title">
-      <div><h2 id="install-title">Get started</h2><p>Extract the complete ZIP folder before launching. The original scanner runtime and extension need to stay together.</p><div class="notice">Use the scanner only on networks you own or are authorized to inspect. The original Advanced IP Scanner files remain the vendor’s software. This extended package is an independent community build and is not affiliated with Famatech.</div></div>
-      <ol class="steps"><li><span class="step-number">1</span><span>Download and extract <strong>AdvancedIPScannerExtended.zip</strong> to a folder you can access.</span></li><li><span class="step-number">2</span><span>Open <strong>dist\AdvancedIPScannerExtended.exe</strong> to launch the scanner with the extension.</span></li><li><span class="step-number">3</span><span>For MCP control, configure <strong>dist\AdvancedIPScannerMcp.exe</strong> in your MCP client while the scanner is running.</span></li></ol>
+      <div><h2 id="install-title">Get started</h2><p>Download and open one standalone executable. It unpacks its scanner runtime and extension into your local app-data cache on first launch.</p><div class="notice">Use the scanner only on networks you own or are authorized to inspect. The original Advanced IP Scanner files remain the vendor’s software. This extended build is an independent community project and is not affiliated with Famatech. No separate MCP helper is included.</div></div>
+      <ol class="steps"><li><span class="step-number">1</span><span>Download <strong>AdvancedIPScannerExtended.exe</strong>.</span></li><li><span class="step-number">2</span><span>Open the executable. It prepares its embedded runtime and launches <strong>Advanced IP Scanner Extended</strong>.</span></li><li><span class="step-number">3</span><span>Scan a network you are authorized to inspect. Updates to the app can be downloaded by returning to this page.</span></li></ol>
     </section>
   </main>
-  <footer class="shell"><span>Advanced IP Scanner Extended · Windows package</span><a href="https://github.com/BullerWilliam/Internet-Searcher" target="_blank" rel="noreferrer">Source repository</a></footer>
+  <footer class="shell"><span>Advanced IP Scanner Extended · Standalone Windows executable</span><a href="https://github.com/BullerWilliam/Internet-Searcher" target="_blank" rel="noreferrer">Source repository</a></footer>
   <script>
     const storageBase='https://raw.githubusercontent.com/BullerWilliam/NetfluxStorage/main/InternetSearcher/';
     const button=document.getElementById('download-button');
@@ -136,7 +136,7 @@
 
     function formatBytes(bytes){if(bytes<1024*1024)return `${Math.max(1,Math.round(bytes/1024))} KB`;return `${(bytes/(1024*1024)).toFixed(1)} MB`;}
     function digestHex(bytes){return crypto.subtle.digest('SHA-256',bytes).then(hash=>Array.from(new Uint8Array(hash),byte=>byte.toString(16).padStart(2,'0')).join(''));}
-    function validManifest(value){return value&&typeof value==='object'&&typeof value.file==='string'&&/^AdvancedIPScannerExtended\.zip$/.test(value.file)&&Number.isSafeInteger(value.size)&&value.size>0&&/^[a-f0-9]{64}$/i.test(value.sha256||'')&&Array.isArray(value.chunks)&&value.chunks.length>0&&value.chunks.every(chunk=>chunk&&/^part-\d{3}\.bin$/.test(chunk.file)&&Number.isSafeInteger(chunk.size)&&chunk.size>0&&/^[a-f0-9]{64}$/i.test(chunk.sha256||''));}
+    function validManifest(value){return value&&typeof value==='object'&&typeof value.file==='string'&&/^AdvancedIPScannerExtended\.exe$/.test(value.file)&&Number.isSafeInteger(value.size)&&value.size>0&&/^[a-f0-9]{64}$/i.test(value.sha256||'')&&Array.isArray(value.chunks)&&value.chunks.length>0&&value.chunks.every(chunk=>chunk&&/^part-\d{3}\.bin$/.test(chunk.file)&&Number.isSafeInteger(chunk.size)&&chunk.size>0&&/^[a-f0-9]{64}$/i.test(chunk.sha256||''));}
     async function loadRelease(){
       try{
         const response=await fetch(storageBase+'manifest.json',{cache:'no-store'});
@@ -191,7 +191,7 @@
         await Promise.all(workers);
         if(received!==releaseManifest.size)throw new Error('The assembled package size does not match the manifest.');
         status.textContent='Checking complete package…';
-        const archive=new Blob(parts,{type:'application/zip'});
+        const archive=new Blob(parts,{type:'application/octet-stream'});
         const actual=await digestHex(await archive.arrayBuffer());
         if(actual.toLowerCase()!==releaseManifest.sha256.toLowerCase())throw new Error('The complete package failed its SHA-256 check.');
         const url=URL.createObjectURL(archive);

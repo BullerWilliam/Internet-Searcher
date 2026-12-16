@@ -10,6 +10,18 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AssemblyName>AdvancedIPScannerExtended</AssemblyName>
+    <AssemblyTitle>Advanced IP Scanner Extended</AssemblyTitle>
+    <Product>Advanced IP Scanner Extended</Product>
+    <Description>Standalone extended network scanner for Windows</Description>
+    <Version>2.5.4594.1</Version>
+    <AssemblyVersion>2.5.4594.1</AssemblyVersion>
+    <FileVersion>2.5.4594.1</FileVersion>
     <ApplicationManifest></ApplicationManifest>
   </PropertyGroup>
+  <ItemGroup Condition="'$(EmbeddedPayloadPath)' != ''">
+    <EmbeddedResource Include="$(EmbeddedPayloadPath)" LogicalName="ExtendedPayload.zip" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(PayloadSha256)' != ''">
+    <AssemblyMetadata Include="PayloadSha256" Value="$(PayloadSha256)" />
+  </ItemGroup>
 </Project>

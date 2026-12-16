@@ -22,7 +22,7 @@ The existing application already implements ICMP and ARP discovery, DNS/NetBIOS 
 
 ## Extension
 
-`dist/AdvancedIPScannerExtended.exe` launches the signed, original scanner and injects `dist/extension/AIPSInsightsQt.dll` into its process. The extension adds **Network map**, **Printers**, and **Router** tabs to the scanner's existing Qt tab control and removes the Favorites tab. It appends an **Open services** column to the original Results model. Added controls use the scanner's Qt runtime and style.
+`dist/AdvancedIPScannerExtended.exe` is a standalone Windows executable. It embeds the signed original scanner runtime, the native extension DLL, and the OS icon assets. On first launch it unpacks the embedded runtime into the current user's Local AppData cache, starts the scanner, and attaches the extension. The main window is titled **Advanced IP Scanner Extended**. No separate runtime folder or MCP executable is needed.
 
 The original **Scan** control is moved into the shared toolbar and starts the enhanced flow, including router metadata and hosted-page checks. Its scanning state persists across tabs. The bottom progress panel shows the current phase, percentage, address/device progress, and live-device count. Advanced IP Scanner's bundled console engine runs in parallel batches alongside ICMP/TCP, UDP, ARP, UPnP, mDNS, and WSD discovery. Device names use DNS, NetBIOS, mDNS, LLMNR, SNMP, SMB, service greetings, HTTP page titles, and TLS certificates. Unresponsive range addresses are not inserted as placeholder devices. Previously reported offline devices remain available with **Show offline devices** enabled. Clicking **Open services** opens available service and hosted-page actions for that device. The **Clear** control removes scan data.
 
@@ -36,20 +36,8 @@ Scan settings are saved as they change and flushed again when the app closes. Th
 
 ### Build and launch
 
-Run `build.ps1` from this repository on Windows with .NET 10 and Visual Studio 2022 C++ Build Tools. The native extension targets the original Qt 5.6.3 runtime. The build script currently expects its matching header/import-library build cache at `%LOCALAPPDATA%\Temp\AIPSQtSource\qtbase`.
+Run `build.ps1` from this repository on Windows with .NET 10 and Visual Studio 2022 C++ Build Tools. The native extension targets the original Qt 5.6.3 runtime. The build script expects its matching header/import-library build cache at `%LOCALAPPDATA%\Temp\AIPSQtSource\qtbase`.
 
-Launch `dist/AdvancedIPScannerExtended.exe`. It opens the original signed Advanced IP Scanner window with the extension attached. The built MCP server is `dist/AdvancedIPScannerMcp.exe`; start it from an MCP client configuration such as:
-
-```json
-{
-  "mcpServers": {
-    "advanced-ip-scanner": {
-      "command": "C:\\path\\to\\Internet Searcher\\dist\\AdvancedIPScannerMcp.exe"
-    }
-  }
-}
-```
-
-Keep the scanner running while using MCP. Tools include get_state, capture_screenshot, scan_range, press_scan_button, get_scan_results, clear_scan, save_scan, load_scan, move_map_node, fit_map, check_router, get_router_info, and select_tab. `scan_range` accepts IPv4 CIDR ranges from /20 through /32 or an inclusive address range up to 5,000 hosts. Scans should be limited to networks you are authorized to inspect. MCP can capture the app window directly, control scanner tabs, exercise the original Scan control, move router/device nodes, clear or save scan data, and report live results.
+Launch `dist/AdvancedIPScannerExtended.exe`. Its embedded runtime is unpacked automatically the first time it runs. The downloadable release is this executable alone, with no ZIP extraction, separate runtime folder, or MCP helper. Scans should be limited to networks you are authorized to inspect.
 
 The installer was obtained from [Advanced IP Scanner's official download page](https://www.advanced-ip-scanner.com/download/). Keep vendor binaries and their license notices intact when using or sharing this repository.

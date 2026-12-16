@@ -149,6 +149,7 @@ namespace {
 constexpr DWORD kHostedPageTimeoutMs=120000;
 constexpr DWORD kHostedPreviewFetchTimeoutMs=10000;
 const wchar_t kMainTitle[] = L"Advanced IP Scanner";
+const wchar_t kExtendedTitle[] = L"Advanced IP Scanner Extended";
 const UINT kInstallMessage = WM_APP + 0x5A0;
 const UINT kBridgeMessage = WM_APP + 0x5A1;
 const UINT kScanFinishedMessage = WM_APP + 0x5A2;
@@ -3128,7 +3129,8 @@ void InstallQtTabs() {
     const auto windows=QApplication::topLevelWidgets();
     for(QWidget* widget:windows){
         auto* main=qobject_cast<QMainWindow*>(widget);if(!main)continue;
-        if(main->windowTitle()!=QString::fromWCharArray(kMainTitle))continue;
+        const QString currentTitle=main->windowTitle();
+        if(currentTitle!=QString::fromWCharArray(kMainTitle)&&currentTitle!=QString::fromWCharArray(kExtendedTitle))continue;
         const auto tabs=main->findChildren<QTabWidget*>();
         for(QTabWidget* candidate:tabs){
             if(candidate->count()<1)continue;
@@ -3140,6 +3142,7 @@ void InstallQtTabs() {
         if(g_mainTabs)break;
     }
     if(!g_mainTabs)return;
+    g_mainWidget->setWindowTitle(QString::fromWCharArray(kExtendedTitle));
     LoadScanPreferences();
     if(auto* bar=g_mainWidget->menuBar()){
         bar->clear();QMenu* file=bar->addMenu(QStringLiteral("File"));file->addAction(QStringLiteral("Save scan"),g_mainWidget,[](){SaveScan();});file->addAction(QStringLiteral("Load scan"),g_mainWidget,[](){LoadScan();});

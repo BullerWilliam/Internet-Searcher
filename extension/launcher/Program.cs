@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.IO.Compression;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -14,6 +16,8 @@ internal static class Program
     private const uint MemRelease = 0x8000;
     private const uint WaitObject0 = 0;
     private const uint WaitTimeout = 0x102;
+    private const string WindowTitle = "Advanced IP Scanner Extended";
+    private const string PayloadResourceName = "ExtendedPayload.zip";
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern nint OpenProcess(uint desiredAccess, bool inheritHandle, uint processId);
@@ -52,42 +56,118 @@ internal static class Program
     [STAThread]
     private static int Main()
     {
-        string repo = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, ".."));
-        string appFolder = Path.Combine(repo, "vendor_reference", "extracted", "app", "Advanced IP Scanner v2");
-        string scanner = Path.Combine(appFolder, "advanced_ip_scanner.exe");
-        string extension = Path.Combine(repo, "dist", "extension", "AIPSInsightsQt.dll");
-
-        if (!File.Exists(scanner) || !File.Exists(extension))
-        {
-            MessageBoxW(0,
-                "The original Advanced IP Scanner files or the extension DLL are missing. Rebuild the project from the repository root.",
-                "Advanced IP Scanner", 0x10);
-            return 2;
-        }
-
         try
         {
+            string runtimeRoot = ExtractRuntimePayload();
+            string appFolder = Path.Combine(runtimeRoot, "vendor_reference", "extracted", "app", "Advanced IP Scanner v2");
+            string scanner = Path.Combine(appFolder, "advanced_ip_scanner.exe");
+            string extension = Path.Combine(runtimeRoot, "dist", "extension", "AIPSInsightsQt.dll");
+
+            if (!File.Exists(scanner) || !File.Exists(extension))
+            {
+                MessageBoxW(0,
+                    "The embedded scanner files are incomplete. Re-download Advanced IP Scanner Extended and try again.",
+                    WindowTitle, 0x10);
+                return 2;
+            }
+
             using Process scannerProcess = Process.Start(new ProcessStartInfo
             {
                 FileName = scanner,
                 WorkingDirectory = appFolder,
                 UseShellExecute = false
-            }) ?? throw new InvalidOperationException("Windows could not start the original scanner.");
+            }) ?? throw new InvalidOperationException("Windows could not start Advanced IP Scanner Extended.");
 
             scannerProcess.WaitForInputIdle(15000);
             if (!Inject(scannerProcess, extension))
             {
                 MessageBoxW(0,
-                    "Advanced IP Scanner opened, but its network insights extension could not be attached. The original scanner remains open.",
-                    "Advanced IP Scanner", 0x30);
+                    "Advanced IP Scanner Extended opened, but its network insights could not be attached. The scanner remains open.",
+                    WindowTitle, 0x30);
                 return 3;
             }
             return 0;
         }
         catch (Exception ex)
         {
-            MessageBoxW(0, ex.Message, "Advanced IP Scanner", 0x10);
+            MessageBoxW(0, ex.Message, WindowTitle, 0x10);
             return 1;
+        }
+    }
+
+    private static string ExtractRuntimePayload()
+    {
+        string payloadHash = typeof(Program).Assembly
+            .GetCustomAttributes<AssemblyMetadataAttribute>()
+            .FirstOrDefault(attribute => attribute.Key == "PayloadSha256")?.Value ?? string.Empty;
+        if (payloadHash.Length != 64 || payloadHash.Any(character => !Uri.IsHexDigit(character)))
+            throw new InvalidOperationException("The embedded runtime version is missing. Rebuild the standalone executable.");
+
+        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (string.IsNullOrWhiteSpace(localAppData)) localAppData = Path.GetTempPath();
+        string cacheRoot = Path.Combine(localAppData, "InternetSearcher", "Advanced IP Scanner Extended");
+        string runtimeRoot = Path.Combine(cacheRoot, payloadHash.ToLowerInvariant());
+        string markerPath = Path.Combine(runtimeRoot, ".payload-ready");
+        string scannerPath = Path.Combine(runtimeRoot, "vendor_reference", "extracted", "app", "Advanced IP Scanner v2", "advanced_ip_scanner.exe");
+        string extensionPath = Path.Combine(runtimeRoot, "dist", "extension", "AIPSInsightsQt.dll");
+        if (File.Exists(markerPath) && File.Exists(scannerPath) && File.Exists(extensionPath)) return runtimeRoot;
+
+        Directory.CreateDirectory(cacheRoot);
+        using var mutex = new Mutex(false, $"Local\\InternetSearcher-Extended-{payloadHash.ToLowerInvariant()}");
+        try { mutex.WaitOne(); }
+        catch (AbandonedMutexException) { }
+        try
+        {
+            if (File.Exists(markerPath) && File.Exists(scannerPath) && File.Exists(extensionPath)) return runtimeRoot;
+            if (Directory.Exists(runtimeRoot))
+                throw new InvalidDataException("The saved app runtime is incomplete. Remove its cache folder under LocalAppData and start this executable again.");
+
+            string stagingRoot = Path.Combine(cacheRoot, $".extract-{payloadHash[..16]}-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(stagingRoot);
+            try
+            {
+                using Stream payload = typeof(Program).Assembly.GetManifestResourceStream(PayloadResourceName)
+                    ?? throw new InvalidDataException("The app runtime is missing from this executable.");
+                using var archive = new ZipArchive(payload, ZipArchiveMode.Read, leaveOpen: false);
+                string extractionPrefix = Path.GetFullPath(stagingRoot) + Path.DirectorySeparatorChar;
+                foreach (ZipArchiveEntry entry in archive.Entries)
+                {
+                    string relativeName = entry.FullName.Replace('/', Path.DirectorySeparatorChar);
+                    string destination = Path.GetFullPath(Path.Combine(stagingRoot, relativeName));
+                    if (!destination.StartsWith(extractionPrefix, StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException("The bundled app runtime contains an unsafe path.");
+
+                    if (entry.FullName.EndsWith('/'))
+                    {
+                        Directory.CreateDirectory(destination);
+                        continue;
+                    }
+
+                    string? parent = Path.GetDirectoryName(destination);
+                    if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+                    using Stream input = entry.Open();
+                    using var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                    input.CopyTo(output);
+                }
+
+                string extractedScanner = Path.Combine(stagingRoot, "vendor_reference", "extracted", "app", "Advanced IP Scanner v2", "advanced_ip_scanner.exe");
+                string extractedExtension = Path.Combine(stagingRoot, "dist", "extension", "AIPSInsightsQt.dll");
+                if (!File.Exists(extractedScanner) || !File.Exists(extractedExtension))
+                    throw new InvalidDataException("The embedded scanner runtime is incomplete.");
+
+                File.WriteAllText(Path.Combine(stagingRoot, ".payload-ready"), payloadHash);
+                Directory.Move(stagingRoot, runtimeRoot);
+                return runtimeRoot;
+            }
+            catch
+            {
+                if (Directory.Exists(stagingRoot)) Directory.Delete(stagingRoot, recursive: true);
+                throw;
+            }
+        }
+        finally
+        {
+            mutex.ReleaseMutex();
         }
     }
 
