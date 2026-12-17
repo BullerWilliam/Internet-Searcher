@@ -16,8 +16,8 @@ internal static class Program
     private const uint MemRelease = 0x8000;
     private const uint WaitObject0 = 0;
     private const uint WaitTimeout = 0x102;
-    private const string WindowTitle = "Advanced IP Scanner Extended";
-    private const string PayloadResourceName = "ExtendedPayload.zip";
+    private const string WindowTitle = "Network Scanner";
+    private const string PayloadResourceName = "NetworkScannerPayload.zip";
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern nint OpenProcess(uint desiredAccess, bool inheritHandle, uint processId);
@@ -66,7 +66,7 @@ internal static class Program
             if (!File.Exists(scanner) || !File.Exists(extension))
             {
                 MessageBoxW(0,
-                    "The embedded scanner files are incomplete. Re-download Advanced IP Scanner Extended and try again.",
+                    "The embedded scanner files are incomplete. Re-download Network Scanner and try again.",
                     WindowTitle, 0x10);
                 return 2;
             }
@@ -76,13 +76,13 @@ internal static class Program
                 FileName = scanner,
                 WorkingDirectory = appFolder,
                 UseShellExecute = false
-            }) ?? throw new InvalidOperationException("Windows could not start Advanced IP Scanner Extended.");
+            }) ?? throw new InvalidOperationException("Windows could not start Network Scanner.");
 
             scannerProcess.WaitForInputIdle(15000);
             if (!Inject(scannerProcess, extension))
             {
                 MessageBoxW(0,
-                    "Advanced IP Scanner Extended opened, but its network insights could not be attached. The scanner remains open.",
+                    "Network Scanner opened, but its network insights could not be attached. The scanner remains open.",
                     WindowTitle, 0x30);
                 return 3;
             }

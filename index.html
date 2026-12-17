@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#07141b">
-  <meta name="description" content="Download Advanced IP Scanner Extended for Windows. Discover local network devices with a live map, service details, hosted pages, and router information.">
-  <title>Advanced IP Scanner Extended — Download</title>
+  <meta name="description" content="Download Network Scanner for Windows. Discover local network devices with a live map, service details, hosted pages, and router information.">
+  <title>Network Scanner — Download</title>
   <style>
     :root{color-scheme:dark;font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;background:#07141b;color:#eff8fa;font-synthesis:none;text-rendering:optimizeLegibility;-webkit-font-smoothing:antialiased;--muted:#91a5ad;--line:#ffffff16;--cyan:#65e1d1;--blue:#77b7ff;--panel:#0d2029}
     *{box-sizing:border-box}
@@ -69,9 +69,9 @@
 </head>
 <body>
   <header class="shell">
-    <a class="brand" href="/" aria-label="Advanced IP Scanner Extended home">
+    <a class="brand" href="/" aria-label="Network Scanner home">
       <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="5" r="2.3" stroke="currentColor" stroke-width="1.7"/><circle cx="5" cy="18" r="2.3" stroke="currentColor" stroke-width="1.7"/><circle cx="19" cy="18" r="2.3" stroke="currentColor" stroke-width="1.7"/><path d="m10.7 6.8-4.4 9m7-9 4.4 9M7.4 18h9.2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg></span>
-      <span>Advanced IP Scanner <strong>Extended</strong></span>
+      <span>Network Scanner</span>
     </a>
     <span class="platform"><span class="platform-dot"></span>Windows desktop</span>
   </header>
@@ -119,11 +119,11 @@
     </section>
 
     <section class="install" aria-labelledby="install-title">
-      <div><h2 id="install-title">Get started</h2><p>Download and open one standalone executable. It unpacks its scanner runtime and extension into your local app-data cache on first launch.</p><div class="notice">Use the scanner only on networks you own or are authorized to inspect. The original Advanced IP Scanner files remain the vendor’s software. This extended build is an independent community project and is not affiliated with Famatech. No separate MCP helper is included.</div></div>
-      <ol class="steps"><li><span class="step-number">1</span><span>Download <strong>AdvancedIPScannerExtended.exe</strong>.</span></li><li><span class="step-number">2</span><span>Open the executable. It prepares its embedded runtime and launches <strong>Advanced IP Scanner Extended</strong>.</span></li><li><span class="step-number">3</span><span>Scan a network you are authorized to inspect. Updates to the app can be downloaded by returning to this page.</span></li></ol>
+      <div><h2 id="install-title">Get started</h2><p>Download and open one standalone executable. It unpacks its scanner runtime and extension into your local app-data cache on first launch.</p><div class="notice">Use the scanner only on networks you own or are authorized to inspect. The original Advanced IP Scanner files remain the vendor’s software. Network Scanner is an independent community project and is not affiliated with Famatech. No separate MCP helper is included.</div></div>
+      <ol class="steps"><li><span class="step-number">1</span><span>Download <strong>NetworkScanner.exe</strong>.</span></li><li><span class="step-number">2</span><span>Open the executable. It prepares its embedded runtime and launches <strong>Network Scanner</strong>.</span></li><li><span class="step-number">3</span><span>Scan a network you are authorized to inspect. Updates to the app can be downloaded by returning to this page.</span></li></ol>
     </section>
   </main>
-  <footer class="shell"><span>Advanced IP Scanner Extended · Standalone Windows executable</span><a href="https://github.com/BullerWilliam/Internet-Searcher" target="_blank" rel="noreferrer">Source repository</a></footer>
+  <footer class="shell"><span>Network Scanner · Standalone Windows executable</span><a href="https://github.com/BullerWilliam/Internet-Searcher" target="_blank" rel="noreferrer">Source repository</a></footer>
   <script>
     const storageBase='https://raw.githubusercontent.com/BullerWilliam/NetfluxStorage/main/InternetSearcher/';
     const button=document.getElementById('download-button');
@@ -136,7 +136,7 @@
 
     function formatBytes(bytes){if(bytes<1024*1024)return `${Math.max(1,Math.round(bytes/1024))} KB`;return `${(bytes/(1024*1024)).toFixed(1)} MB`;}
     function digestHex(bytes){return crypto.subtle.digest('SHA-256',bytes).then(hash=>Array.from(new Uint8Array(hash),byte=>byte.toString(16).padStart(2,'0')).join(''));}
-    function validManifest(value){return value&&typeof value==='object'&&typeof value.file==='string'&&/^AdvancedIPScannerExtended\.exe$/.test(value.file)&&Number.isSafeInteger(value.size)&&value.size>0&&/^[a-f0-9]{64}$/i.test(value.sha256||'')&&Array.isArray(value.chunks)&&value.chunks.length>0&&value.chunks.every(chunk=>chunk&&/^part-\d{3}\.bin$/.test(chunk.file)&&Number.isSafeInteger(chunk.size)&&chunk.size>0&&/^[a-f0-9]{64}$/i.test(chunk.sha256||''));}
+    function validManifest(value){return value&&typeof value==='object'&&typeof value.file==='string'&&/^NetworkScanner\.exe$/.test(value.file)&&Number.isSafeInteger(value.size)&&value.size>0&&/^[a-f0-9]{64}$/i.test(value.sha256||'')&&Array.isArray(value.chunks)&&value.chunks.length>0&&value.chunks.every(chunk=>chunk&&/^part-\d{3}\.bin$/.test(chunk.file)&&Number.isSafeInteger(chunk.size)&&chunk.size>0&&/^[a-f0-9]{64}$/i.test(chunk.sha256||''));}
     async function loadRelease(){
       try{
         const response=await fetch(storageBase+'manifest.json',{cache:'no-store'});

@@ -121,12 +121,12 @@ finally {
     Remove-VerifiedTempPath -Path $payloadZip -Directory $false
 }
 
-$mcpArtifactNames = @('AdvancedIPScannerMcp.exe', 'AdvancedIPScannerMcp.pdb', 'AdvancedIPScannerMcp.deps.json', 'AdvancedIPScannerMcp.runtimeconfig.json')
-foreach ($artifactName in $mcpArtifactNames) {
+$obsoleteArtifactNames = @('AdvancedIPScannerExtended.exe', 'AdvancedIPScannerExtended.pdb', 'AdvancedIPScannerMcp.exe', 'AdvancedIPScannerMcp.pdb', 'AdvancedIPScannerMcp.deps.json', 'AdvancedIPScannerMcp.runtimeconfig.json')
+foreach ($artifactName in $obsoleteArtifactNames) {
     $artifactPath = Join-Path $repo (Join-Path 'dist' $artifactName)
     if (Test-Path -LiteralPath $artifactPath -PathType Leaf) { Remove-Item -LiteralPath $artifactPath -Force }
 }
 
 Write-Host 'Standalone build complete:'
-Write-Host (Join-Path $repo 'dist\AdvancedIPScannerExtended.exe')
+Write-Host (Join-Path $repo 'dist\NetworkScanner.exe')
 Write-Host 'The executable embeds the original scanner runtime, extension DLL, and OS icon assets. No separate MCP executable is built.'
